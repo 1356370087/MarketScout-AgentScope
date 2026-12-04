@@ -1,0 +1,102 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  color: #19323b;
+  background: #f4f6f7;
+}
+.console {
+  min-height: 100vh;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 24px;
+  color: white;
+  font-size: 20px;
+}
+.brand .anticon {
+  color: #89d5bd;
+}
+.console-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 28px;
+  background: white;
+  border-bottom: 1px solid #dde5e5;
+}
+.console-main {
+  width: 100%;
+  max-width: 1600px;
+  margin: 0 auto;
+  padding: 22px 32px 48px;
+}
+.console-main .ant-card {
+  margin: 0 0 16px;
+}
+.toolbar {
+  margin-bottom: 14px;
+}
+.metrics,
+.shortcuts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 16px;
+}
+.json {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 420px;
+  overflow: auto;
+  margin: 0;
+}
+.json-input {
+  font-family: ui-monospace, monospace;
+}
+.mobile-menu {
+  display: none;
+}
+.close-menu {
+  display: none;
+}
+@media (max-width: 991px) {
+  .console-sider {
+    position: fixed !important;
+    inset: 0 auto 0 0;
+    z-index: 10;
+    overflow: auto;
+  }
+  .close-menu {
+    display: block;
+    border: 0;
+    background: transparent;
+    color: white;
+    font-size: 24px;
+    margin-left: auto;
+    cursor: pointer;
+  }
+  .mobile-menu {
+    display: inline-flex;
+  }
+  .console .ant-layout-sider-zero-width-trigger {
+    display: none;
+  }
+}
+@media (max-width: 720px) {
+  .console-main {
+    padding: 16px;
+  }
+  .console-header {
+    padding: 0 16px;
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 56px;
+    line-height: 28px;
+  }
+  .console-header .ant-avatar + span {
+    display: none;
+  }
+}

@@ -9,6 +9,7 @@ existing test suite remain unaffected.
 from __future__ import annotations
 
 import logging
+import os
 
 from fastapi import FastAPI
 
@@ -16,6 +17,7 @@ from .database import dispose_engine, get_engine
 from .keys import KeyError_, load_key_material
 from .routers import admin_router, auth_router
 from .settings import IAMSettings, get_settings
+from .schema_contract import uses_ruoyi
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +31,9 @@ def mount_rbac(app: FastAPI) -> None:
     settings = get_settings()
     if not settings.database_url:
         logger.info("IAM database not configured; auth/admin routers are unavailable in local bypass mode.")
+        return
+    if uses_ruoyi():
+        # The separately deployed identity API owns account and session writes.
         return
     app.include_router(auth_router)
     app.include_router(admin_router)
@@ -51,7 +56,14 @@ async def startup_checks(settings: IAMSettings | None = None) -> None:
     if not settings.database_url:
         logger.warning("IAM startup running in explicit local development bypass mode.")
         return
-    for kind in ("access", "refresh"):
+    if uses_ruoyi():
+        from sqlalchemy import text
+        if not all(os.getenv(name) for name in ("MARKETSCOUT_OIDC_ISSUER", "MARKETSCOUT_OIDC_RESOURCE_SECRET")):
+            raise StartupError("ruoyi_resource_configuration_missing")
+        async with get_engine().connect() as connection:
+            if not await connection.scalar(text("SELECT EXISTS(SELECT 1 FROM ruoyi.ms_cutover)")):
+                raise StartupError("ruoyi_identity_cutover_pending")
+    for kind in (() if uses_ruoyi() else ("access", "refresh")):
         try:
             load_key_material(kind, settings=settings)  # type: ignore[arg-type]
         except KeyError_ as exc:

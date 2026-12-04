@@ -1,0 +1,4 @@
+services:
+  proxy:
+    volumes:
+      - ./deploy/ruoyi/admin.locations:/etc/nginx/marketscout/admin.locations:ro

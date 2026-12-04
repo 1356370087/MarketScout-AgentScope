@@ -12,9 +12,9 @@ test("Agent Teams: authenticated research, dependency handoff, report and shutdo
   ];
   const question = "请用 Agent Teams 研究 PostgreSQL 17 官方文档。全程只创建并使用两名成员：vacuum-checker 负责 VACUUM 的作用及是否回收操作系统磁盘空间；analyze-checker 负责 ANALYZE 的作用及统计信息与查询规划的关系。先创建两个互相独立的研究任务，再创建 blockedBy 前两项的汇总任务，汇总任务复用两个任务的事实 requirement_ids，owner 必须填写已有 vacuum-checker 的成员 ID。复用成员完成汇总，不得新增或替换成员，不得创建 summarizer，三项任务全部完成前不得关闭这两名成员。每个任务分别填写简短 subject 和完整 description，成员先提交计划供 Lead 审核；由 Lead 明确通过后研究。成员分享发现，汇总任务通过 TaskGet 读取已接纳的前置结果。最终用中文输出不超过 700 字的对比报告，附官方引用，完成后正常关闭团队。只使用所选两个官方页面；不研究配置、性能基准或未被询问的功能。";
   await page.goto("/login");
-  await page.getByLabel("工作邮箱").fill(process.env.E2E_ADMIN_EMAIL!);
-  await page.getByLabel("密码", { exact: true }).fill(process.env.E2E_ADMIN_PASSWORD!);
-  await page.getByRole("button", { name: "进入研究台" }).click();
+  await page.getByLabel(/邮箱/).fill(process.env.E2E_ADMIN_EMAIL!);
+  await page.locator('input[type="password"]').first().fill(process.env.E2E_ADMIN_PASSWORD!);
+  await page.getByRole("button", { name: /^(进入研究台|登录并继续)$/ }).click();
   await expect(page).toHaveURL(/\/(research\/new|admin\/configurations)$/);
   if (page.url().endsWith("/admin/configurations")) await page.goto("/research/new");
   const api = authenticatedRequest(page);

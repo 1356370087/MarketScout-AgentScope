@@ -17,9 +17,9 @@ for (const mode of ["web", "documents", "hybrid", "specific"]) {
     expect(selection, `E2E_SOURCE_SELECTIONS 缺少 ${mode} 的真实资料选择`).toBeTruthy();
     if (process.env.E2E_ADMIN_EMAIL && process.env.E2E_ADMIN_PASSWORD) {
       await page.goto("/login");
-      await page.getByLabel("工作邮箱").fill(process.env.E2E_ADMIN_EMAIL);
-      await page.getByLabel("密码", { exact: true }).fill(process.env.E2E_ADMIN_PASSWORD);
-      await page.getByRole("button", { name: "进入研究台" }).click();
+      await page.getByLabel(/邮箱/).fill(process.env.E2E_ADMIN_EMAIL);
+      await page.locator('input[type="password"]').first().fill(process.env.E2E_ADMIN_PASSWORD);
+      await page.getByRole("button", { name: /^(进入研究台|登录并继续)$/ }).click();
       await expect(page).toHaveURL(/\/research\/new$/);
     } else {
       expect(process.env.NEXT_PUBLIC_LOCAL_DEV_AUTH_BYPASS).toBe("true");

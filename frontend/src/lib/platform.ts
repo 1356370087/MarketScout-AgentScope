@@ -33,7 +33,7 @@ export function canOpenAdmin(permissions: string[] = []) {
   return permissions.some((item) => item.startsWith("platform.") || item.startsWith("iam.users.") || item.startsWith("iam.roles.") || item === "iam.audit.read");
 }
 export function workspaceReturnPath(value: string | null) {
-  return value && /^\/(research(?:\/|$)|documents(?:\/|$)|knowledge(?:\/|$)|usage(?:\?|$)|settings(?:\?|$)|account\/)/.test(value) && !value.startsWith("//") ? value : "/research/new";
+  return value && /^\/(research(?:\/|$)|documents(?:\/|$)|knowledge(?:\/|$)|intelligence(?:\/|$)|usage(?:\?|$)|settings(?:\?|$)|account\/)/.test(value) && !value.includes("\\") ? value : "/research/new";
 }
 export const money = (micro: unknown) => `$${(Number(micro ?? 0) / 1_000_000).toFixed(4)}`;
 

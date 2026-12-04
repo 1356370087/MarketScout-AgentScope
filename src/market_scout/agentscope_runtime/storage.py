@@ -18,7 +18,7 @@ from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
-from security.rbac.schema_contract import BUSINESS_SEARCH_PATH
+from security.rbac.schema_contract import business_search_path
 
 from market_scout.agentscope_runtime.settings import ASRuntimeSettings
 
@@ -38,14 +38,15 @@ def _sqlite_demo_path() -> Path:
     return db
 
 
-def build_engine_kwargs(settings: ASRuntimeSettings) -> dict[str, Any]:
+def build_engine_kwargs(settings: ASRuntimeSettings, *, framework_only: bool = False) -> dict[str, Any]:
     """PostgreSQL 连接参数：把框架表固定在独立 schema。"""
     if settings.is_demo:
         return {}
+    search_path = settings.database_schema if framework_only else f"{settings.database_schema},{business_search_path()}"
     return {
         "pool_pre_ping": True,
         "connect_args": {
-            "server_settings": {"search_path": f"{settings.database_schema},{BUSINESS_SEARCH_PATH}"},
+            "server_settings": {"search_path": search_path},
         },
     }
 
@@ -66,7 +67,7 @@ def build_storage(settings: ASRuntimeSettings | None = None):
         settings.database_url,
         create_tables=settings.storage_auto_create,
         auto_migrate=False,
-        engine_kwargs=build_engine_kwargs(settings),
+        engine_kwargs=build_engine_kwargs(settings, framework_only=True),
     )
 
 
@@ -74,6 +75,17 @@ async def ensure_runtime_schema(engine: AsyncEngine, schema: str) -> None:
     """CREATE SCHEMA IF NOT EXISTS（create_all 不会自建 schema）。"""
     async with engine.begin() as conn:
         await conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}"'))
+
+
+async def prepare_development_schema(settings: ASRuntimeSettings) -> None:
+    if settings.is_demo or not settings.storage_auto_create:
+        return
+    from sqlalchemy.ext.asyncio import create_async_engine
+    engine = create_async_engine(settings.database_url, **build_engine_kwargs(settings, framework_only=True))
+    try:
+        await ensure_runtime_schema(engine, settings.database_schema)
+    finally:
+        await engine.dispose()
 
 
 async def run_storage_migrations(settings: ASRuntimeSettings | None = None) -> None:
@@ -92,7 +104,7 @@ async def run_storage_migrations(settings: ASRuntimeSettings | None = None) -> N
             return
     # Migration existence checks must not mistake legacy public tables for
     # tables owned by the native schema.
-    migration_kwargs = {"connect_args": {"server_settings": {"search_path": settings.database_schema}}}
+    migration_kwargs = build_engine_kwargs(settings, framework_only=True)
     engine = create_async_engine(settings.database_url, **migration_kwargs)
     try:
         await ensure_runtime_schema(engine, settings.database_schema)

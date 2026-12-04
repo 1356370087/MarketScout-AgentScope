@@ -1,0 +1,63 @@
+x-id-env: &identity
+  IAM_IDENTITY_PROVIDER: ruoyi
+  MARKETSCOUT_OIDC_ISSUER: ${MARKETSCOUT_OIDC_ISSUER:?请配置公开的若依认证根地址}
+  MARKETSCOUT_OIDC_ORIGIN: http://ruoyi-identity:9099
+  MARKETSCOUT_OIDC_RESOURCE_SECRET: ${MARKETSCOUT_OIDC_RESOURCE_SECRET:?请配置资源内省凭据}
+x-issuer-env: &issuer
+  <<: *identity
+  APP_ENV: ${APP_ENV:-production}
+  IAM_DATABASE_URL: ${IAM_DATABASE_URL:?请配置远程业务数据库连接}
+  IAM_TOKEN_DIGEST_SECRET: ${IAM_TOKEN_DIGEST_SECRET:?请沿用现有的一次性邮件令牌摘要密钥}
+  PLATFORM_SECRET_ENCRYPTION_KEY: ${PLATFORM_SECRET_ENCRYPTION_KEY:?请沿用现有平台凭据加密主密钥}
+  PLATFORM_CONFIGURATION_MODE: ${PLATFORM_CONFIGURATION_MODE:-database}
+  IAM_PUBLIC_BASE_URL: ${MARKETSCOUT_OIDC_ISSUER}
+  IAM_TRUSTED_PROXY_COUNT: ${IAM_TRUSTED_PROXY_COUNT:-0}
+  MARKETSCOUT_OIDC_WEB_SECRET: ${MARKETSCOUT_OIDC_WEB_SECRET:?请配置工作台客户端凭据}
+  REDIS_HOST: ${LITELLM_REDIS_HOST:-172.22.208.30}
+  REDIS_PORT: ${LITELLM_REDIS_PORT:-6379}
+  REDIS_DATABASE: ${RUOYI_REDIS_DATABASE:-2}
+  REDIS_PASSWORD: ${RUOYI_REDIS_PASSWORD:-}
+  RUOYI_INTROSPECTION_PER_MINUTE: ${RUOYI_INTROSPECTION_PER_MINUTE:-600}
+  OIDC_TOKEN_HASH_PEPPER: ${OIDC_TOKEN_HASH_PEPPER:?请配置若依令牌摘要密钥}
+  OIDC_SIGNING_KEY_ENCRYPTION_KEY: ${OIDC_SIGNING_KEY_ENCRYPTION_KEY:?请配置若依签名密钥加密材料}
+services:
+  litellm-redis:
+    profiles: [unused-local-redis]
+  litellm-proxy:
+    depends_on: !override {}
+    environment:
+      LITELLM_REDIS_HOST: ${LITELLM_REDIS_HOST:-172.22.208.30}
+      LITELLM_REDIS_PORT: ${LITELLM_REDIS_PORT:-6379}
+  api:
+    environment: *identity
+  document-worker:
+    environment: {IAM_IDENTITY_PROVIDER: ruoyi}
+  knowledge-worker:
+    environment: {IAM_IDENTITY_PROVIDER: ruoyi}
+  intelligence-worker:
+    environment: {IAM_IDENTITY_PROVIDER: ruoyi}
+  frontend:
+    environment:
+      IAM_IDENTITY_PROVIDER: ruoyi
+      MARKETSCOUT_OIDC_ORIGIN: http://ruoyi-identity:9099
+      MARKETSCOUT_OIDC_ISSUER: ${MARKETSCOUT_OIDC_ISSUER}
+      MARKETSCOUT_OIDC_WEB_SECRET: ${MARKETSCOUT_OIDC_WEB_SECRET}
+  ruoyi-provision:
+    build: &build {context: ., dockerfile: deploy/ruoyi/Dockerfile}
+    environment: *issuer
+    command: ["python", "-m", "security.ruoyi.provision"]
+    depends_on:
+      document-migrate: {condition: service_completed_successfully}
+    restart: "no"
+  ruoyi-identity:
+    build: *build
+    environment: *issuer
+    depends_on:
+      ruoyi-provision: {condition: service_completed_successfully}
+    restart: unless-stopped
+  ruoyi-admin-web:
+    build: {context: admin/web}
+    restart: unless-stopped
+  proxy:
+    volumes:
+      - ./deploy/ruoyi/identity.locations:/etc/nginx/marketscout/identity.locations:ro

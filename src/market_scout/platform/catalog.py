@@ -39,10 +39,14 @@ DERIVED_RUNTIME_FIELDS = frozenset({"model_catalog_snapshot", "sandbox_policy_di
 
 
 def is_bootstrap(name: str) -> bool:
+    if name == "IAM_IDENTITY_PROVIDER" or name.startswith(("MARKETSCOUT_OIDC_", "OIDC_", "RUOYI_")):
+        return True
     return name in BOOTSTRAP_NAMES or name.startswith(("IAM_JWT_", "ROCKETMQ_", "AS_ROCKETMQ_", "AS_TEAM_", "AS_SANDBOX_", "OTEL_EXPORTER_", "KNOWLEDGE_BACKUP_", "KNOWLEDGE_RESTORE_")) or name.endswith(("_DATABASE_URL", "_STORAGE_DIR", "_SIGNING_KEY", "_METRICS_PORT", "_HOST_PORT", "_CALLBACK_PORT"))
 
 
 def is_secret(name: str) -> bool:
+    if name in {"OIDC_TOKEN_HASH_PEPPER", "OIDC_SIGNING_KEY_ENCRYPTION_KEY"}:
+        return True
     return bool(re.search(r"(?:API_KEYS?|SECRET(?:_KEY)?|PASSWORD|ACCESS_KEY|PRIVATE_KEY|MASTER_KEY|SALT_KEY|SIGNING_KEY|ACCESS_TOKEN|SERVICE_KEY|AUTH_TOKEN|BEARER_TOKEN|API_TOKEN|CREDENTIALS)$", name.upper()))
 
 

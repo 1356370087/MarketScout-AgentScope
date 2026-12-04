@@ -13,9 +13,9 @@ test("competitor review through the native application", async ({ page }, info) 
   test.setTimeout(path === "preview" ? 90_000 : 3_600_000);
   page.setDefaultTimeout(20_000);
   await page.goto("/login");
-  await page.getByLabel("工作邮箱").fill(process.env.E2E_ADMIN_EMAIL!);
-  await page.getByLabel("密码", { exact: true }).fill(process.env.E2E_ADMIN_PASSWORD!);
-  await page.getByRole("button", { name: "进入研究台" }).click();
+  await page.getByLabel(/邮箱/).fill(process.env.E2E_ADMIN_EMAIL!);
+  await page.locator('input[type="password"]').first().fill(process.env.E2E_ADMIN_PASSWORD!);
+  await page.getByRole("button", { name: /^(进入研究台|登录并继续)$/ }).click();
   await expect(page).toHaveURL(/\/(research\/new|admin\/configurations)$/);
   const api = authenticatedRequest(page);
   const existingChild = process.env.E2E_COMPETITOR_EXISTING_CHILD;

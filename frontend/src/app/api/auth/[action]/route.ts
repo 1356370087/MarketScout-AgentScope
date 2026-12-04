@@ -1,5 +1,6 @@
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
+import { oidcEnabled, identityOrigin } from "@/lib/oidc";
 import {
   ACCESS_COOKIE,
   backendOrigin,
@@ -21,7 +22,7 @@ const paths: Record<string, string> = {
 };
 
 async function revokeUpstream(accessToken: string): Promise<Response> {
-  return fetch(new URL("/auth/logout", backendOrigin), {
+  return fetch(new URL("/auth/logout", oidcEnabled() ? identityOrigin() : backendOrigin), {
     method: "POST",
     headers: { Authorization: `Bearer ${accessToken}` },
     cache: "no-store",
@@ -30,6 +31,7 @@ async function revokeUpstream(accessToken: string): Promise<Response> {
 
 export async function POST(request: NextRequest, context: { params: Promise<{ action: string }> }) {
   const { action } = await context.params;
+  if (action === "login" && oidcEnabled()) return NextResponse.json({ detail: "use_oidc_authorization_code" }, { status: 410 });
   if (action === "refresh") {
     if (!csrfValid(request) || !sameOriginValid(request)) {
       return NextResponse.json({ detail: "csrf_validation_failed" }, { status: 403 });
@@ -56,20 +58,22 @@ export async function POST(request: NextRequest, context: { params: Promise<{ ac
       // the refresh cookie once and revoke through the fresh pair so the
       // server-side session really dies instead of lingering until TTL.
       if (first.status === 401) access = undefined;
+      else if (!first.ok) return NextResponse.json({ detail: "logout_unavailable" }, { status: 503 });
     }
     if (!access) {
       const pair = await refreshSession(request);
       if (pair === "in_progress") return refreshInProgressResponse();
-      if (pair?.access_token) await revokeUpstream(pair.access_token);
+      if (pair?.access_token && !(await revokeUpstream(pair.access_token)).ok) return NextResponse.json({ detail: "logout_unavailable" }, { status: 503 });
     }
     const response = NextResponse.json({ ok: true });
     clearSession(response);
+    if (oidcEnabled()) response.cookies.set("__Host-ruoyi-sso", "", { path: "/", httpOnly: true, secure: true, sameSite: "lax", maxAge: 0 });
     return response;
   }
   const upstreamPath = paths[action];
   if (!upstreamPath) return NextResponse.json({ detail: "auth_action_not_allowed" }, { status: 404 });
   if (!sameOriginValid(request)) return NextResponse.json({ detail: "csrf_validation_failed" }, { status: 403 });
-  const upstream = await fetch(new URL(upstreamPath, backendOrigin), {
+  const upstream = await fetch(new URL(upstreamPath, oidcEnabled() ? identityOrigin() : backendOrigin), {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: await request.text(),

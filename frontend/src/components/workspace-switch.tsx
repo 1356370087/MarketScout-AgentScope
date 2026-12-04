@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useSyncExternalStore } from "react";
 import { ArrowLeftRight } from "lucide-react";
@@ -19,5 +18,5 @@ export function WorkspaceSwitch({ identity, admin = false }: { identity?: AuthUs
     if (!admin) sessionStorage.setItem(key, workspaceReturnPath(pathname + window.location.search));
   }, [identity, admin, pathname]);
   if (!admin && !canOpenAdmin(identity?.permissions)) return null;
-  return <Link className="workspace-switch" href={admin ? returnPath : "/admin"}><ArrowLeftRight size={15} /><span>{admin ? "切换到研究工作台" : "切换到管理后台"}</span></Link>;
+  return <a className="workspace-switch" href={admin ? returnPath : "/admin"}><ArrowLeftRight size={15} /><span>{admin ? "切换到研究工作台" : "切换到管理后台"}</span></a>;
 }

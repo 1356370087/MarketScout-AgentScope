@@ -19,6 +19,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from agentscope.message import AssistantMsg, UserMsg
 from sqlalchemy import exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
+from security.rbac.schema_contract import uses_ruoyi
 
 from market_scout.agentscope_runtime.recovery import RecoverySession
 from market_scout.agentscope_runtime.recovery_events import public_events
@@ -102,7 +103,7 @@ class NativeRuns:
         except OSError, ValueError:
             raise RecoveryConflict("historical_artifact_corrupted") from None
 
-    async def resume(self, run_id, owner, overrides=None, *, automation=False):
+    async def resume(self, run_id, owner, overrides=None, *, automation=False, principal=None):
         try:
             state, _ = await self.store.load(run_id, owner)
         except KeyError:
@@ -113,7 +114,7 @@ class NativeRuns:
             raise RecoveryConflict("automation_resume_via_work_item")
         if run_id in self.tasks and not self.tasks[run_id].done():
             return True if automation else None
-        started = await self.start(run_id, owner, resume_failed=True)
+        started = await self.start(run_id, owner, resume_failed=True, **({"principal": principal} if principal else {}))
         return started if automation else None
 
     async def create(self, request, principal, *, idempotency_key=None):
@@ -247,6 +248,7 @@ class NativeRuns:
                     **({"review_derivation": derivation} if derivation else {}),
                     "request_metadata": {**request.metadata, "request_id": current_request_id()},
                     "identity": automation["identity"] if automation else {
+                        **({"provider": "ruoyi"} if uses_ruoyi() else {}),
                         "session_id": principal.session_id,
                         "authz_version": principal.authz_version,
                     },
@@ -274,7 +276,7 @@ class NativeRuns:
             await self.start(run_id, owner)
         return run_id
 
-    async def start(self, run_id, owner, *, automatic=False, resume_failed=False):
+    async def start(self, run_id, owner, *, automatic=False, resume_failed=False, principal=None):
         state, _ = await self.store.load(run_id, owner)
         if state.application.get("identity", {}).get("kind") == "intelligence":
             async with self.automation_start_lock:
@@ -288,7 +290,8 @@ class NativeRuns:
                 if len(active) >= settings().max_runs or identity["plan_id"] in active:
                     return False
                 return await self._start(run_id, owner, automatic=automatic, resume_failed=resume_failed)
-        return await self._start(run_id, owner, automatic=automatic, resume_failed=resume_failed)
+        return await self._start(run_id, owner, automatic=automatic, resume_failed=resume_failed,
+                                 **({"principal": principal} if principal else {}))
 
     async def _can_resume_catalogue(self, conn, row):
         """Resume a paid writer's committed result after a provable local assembly failure."""
@@ -324,7 +327,7 @@ class NativeRuns:
                 return True
         return False
 
-    async def _start(self, run_id, owner, *, automatic=False, resume_failed=False):
+    async def _start(self, run_id, owner, *, automatic=False, resume_failed=False, principal=None):
         if self.closed:
             raise RecoveryConflict("runtime_shutting_down")
         state, _ = await self.store.load(run_id, owner)
@@ -333,8 +336,19 @@ class NativeRuns:
         previous = self.tasks.get(run_id)
         if previous is not None and not previous.done():
             return False
+        identity = state.application.get("identity", {})
+        needs_rebind = (uses_ruoyi() and identity.get("session_id") and not identity.get("provider")
+                        and identity.get("kind") != "intelligence")
+        if needs_rebind and principal is None:
+            if automatic:
+                return False
+            raise RecoveryConflict("run_owner_login_required")
         recovery = await RecoverySession.open(self.store, run_id, owner)
         try:
+            if needs_rebind and not recovery.snapshot.application["identity"].get("provider"):
+                from security.ruoyi.provider import rebind_legacy_run
+                if not await rebind_legacy_run(recovery, principal, owner):
+                    raise RecoveryConflict("original_session_no_longer_authorized")
             if resume_failed and state.status == "failed":
                 async with self.store.transaction(recovery.lease) as (connection, row):
                     persisted = row["snapshot"]
@@ -457,12 +471,18 @@ class NativeRuns:
             await recovery.close()
 
     async def decide(
-        self, run_id, owner, action_id, action, message="", command_id=None, *, source_selection=None, expected_version=None, extension_seconds=None, limits=None
+        self, run_id, owner, action_id, action, message="", command_id=None, *, source_selection=None, expected_version=None, extension_seconds=None, limits=None, principal=None
     ):
-        if source_selection is not None:
+        if source_selection is not None or uses_ruoyi():
             snapshot, _ = await self.store.load(run_id, owner)
-            if snapshot.application.get("identity", {}).get("kind") == "intelligence":
+            original_identity = snapshot.application.get("identity", {})
+            if source_selection is not None and original_identity.get("kind") == "intelligence":
                 raise RecoveryConflict("automation_source_changes_require_plan_authorization")
+            if (uses_ruoyi() and original_identity.get("session_id") and not original_identity.get("provider")
+                    and original_identity.get("kind") != "intelligence"):
+                from security.ruoyi.provider import authorized_cutover_owner
+                if not await authorized_cutover_owner(original_identity, principal, owner):
+                    raise RecoveryConflict("original_session_no_longer_authorized")
         payload = {"action": action, "feedback": message}
         if source_selection is not None:
             payload["source_selection"] = source_selection
@@ -486,7 +506,7 @@ class NativeRuns:
             await asyncio.shield(self.tasks[run_id])
         state, _ = await self.store.load(run_id, owner)
         if state.status not in {"completed", "cancelled"}:
-            await self.start(run_id, owner)
+            await self.start(run_id, owner, **({"principal": principal} if principal else {}))
         return {"status": result, "action_id": action_id}
 
     async def cancel(self, run_id, owner, command_id=None):

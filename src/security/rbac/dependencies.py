@@ -25,6 +25,7 @@ from .models import Session, User, UserStatus
 from .principal import Principal
 from .repositories import collect_user_permissions, get_session, get_user_by_id
 from .settings import get_settings, local_dev_bypass_enabled
+from .schema_contract import uses_ruoyi
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,9 @@ async def build_principal(db: AsyncSession, access_token: str) -> Principal:
     Raises ``HTTPException`` (401/403) on any failure so it can be used
     directly inside a dependency or a periodic SSE re-auth check.
     """
+    if uses_ruoyi():
+        from security.ruoyi.provider import authenticate
+        return await authenticate(db, access_token)
     settings = get_settings()
     try:
         decoded = decode_access_token(access_token, settings=settings)
@@ -283,6 +287,9 @@ async def reauthorize_session(db: AsyncSession, principal: Principal) -> Princip
     revoked, the user disabled, or the ``authz_version`` bumped — in which case
     the caller must close the stream.
     """
+    if uses_ruoyi():
+        from security.ruoyi.provider import resolve_session
+        return await resolve_session(db, principal.user_id, principal.session_id, principal.authz_version)
     user = await get_user_by_id(db, principal.user_id)
     if user is None or user.status == UserStatus.DISABLED:
         return None

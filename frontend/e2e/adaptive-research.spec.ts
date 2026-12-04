@@ -31,9 +31,9 @@ for (const scenario of cases) {
   test(`adaptive research: ${scenario.name}`, async ({ page }, testInfo) => {
     test.setTimeout(1_500_000);
     await page.goto("/login");
-    await page.getByLabel("工作邮箱").fill(process.env.E2E_ADMIN_EMAIL!);
-    await page.getByLabel("密码", { exact: true }).fill(process.env.E2E_ADMIN_PASSWORD!);
-    await page.getByRole("button", { name: "进入研究台" }).click();
+    await page.getByLabel(/邮箱/).fill(process.env.E2E_ADMIN_EMAIL!);
+    await page.locator('input[type="password"]').first().fill(process.env.E2E_ADMIN_PASSWORD!);
+    await page.getByRole("button", { name: /^(进入研究台|登录并继续)$/ }).click();
     await expect(page).toHaveURL(/\/(research\/new|admin\/configurations)$/);
     await page.goto("/research/new");
     await page.getByRole("button", { name: "研究偏好", exact: true }).click();

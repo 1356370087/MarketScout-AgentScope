@@ -26,6 +26,7 @@ from market_scout.security.inputs import (
 )
 from security.rbac.database import session_scope
 from security.rbac.dependencies import reauthorize_session, require_permissions
+from security.rbac.schema_contract import uses_ruoyi
 from security.rbac.permissions import (
     RESEARCH_RUN_CONTROL_OWN,
     RESEARCH_RUN_CREATE,
@@ -100,7 +101,7 @@ def build_research_router(service):
         with http_errors():
             validate_http_configurable(request.configurable)
             validate_http_metadata(request.metadata)
-            await service.resume(run_id, principal.user_id, request.configurable)
+            await service.resume(run_id, principal.user_id, request.configurable, **({"principal": principal} if uses_ruoyi() else {}))
             return {"run_id": run_id, "status": "running"}
 
     @router.post("/runs/{run_id}/human-actions/{action_id}")
@@ -114,6 +115,7 @@ def build_research_router(service):
                 action_id,
                 request.action,
                 request.message or "",
+                **({"principal": principal} if uses_ruoyi() else {}),
                 **({"source_selection": request.source_selection.model_dump(mode="json")} if request.source_selection else {}),
                 **({"expected_version": request.expected_version} if request.expected_version is not None else {}),
                 **({"extension_seconds": request.extension_seconds} if request.extension_seconds is not None else {}),

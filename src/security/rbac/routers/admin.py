@@ -66,10 +66,11 @@ async def list_users(
     status_filter: str | None = Query(default=None, alias="status"),
     search: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_transactional_db),
 ) -> list[UserOut]:
     """List users (optionally filtered by status/email search)."""
-    users = await users_service.list_users(db, status=status_filter, search=search, limit=limit)
+    users = await users_service.list_users(db, status=status_filter, search=search, limit=limit, offset=offset)
     return [_user_out(u) for u in users]
 
 

@@ -6,12 +6,13 @@ from dataclasses import dataclass
 
 from market_scout.research_time import business_time
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import User, UserRole, UserStatus
 from ..repositories import collect_user_permissions, count_active_admins
 from ..roles import ADMIN_CODE
+from ..schema_contract import uses_ruoyi
 from . import audit, email_tokens
 from .roles import RoleError, get_role_by_code
 from .sessions import bump_authz_version
@@ -68,13 +69,14 @@ async def list_users(
     status: str | None = None,
     search: str | None = None,
     limit: int = 50,
+    offset: int = 0,
 ) -> list[UserView]:
     """Return users (optionally filtered) as read models newest first."""
-    query = select(User).order_by(User.create_time.desc()).limit(min(max(limit, 1), 200))
+    query = select(User).order_by(User.create_time.desc(), User.id).limit(min(max(limit, 1), 200)).offset(offset)
     if status:
         query = query.where(User.status == status)
     if search:
-        query = query.where(User.email.ilike(f"%{search}%"))
+        query = query.where(or_(User.email.ilike(f"%{search}%"), User.display_name.ilike(f"%{search}%")))
     result = await db.execute(query)
     users = result.scalars().all()
     views: list[UserView] = []
@@ -258,6 +260,8 @@ async def _guard_last_admin(db: AsyncSession, user_id: str) -> None:
     role_codes, _ = await collect_user_permissions(db, str(user_id))
     if ADMIN_CODE not in role_codes:
         return
+    if uses_ruoyi():
+        await db.execute(text("SELECT role_id FROM ruoyi.sys_role WHERE role_key='admin' FOR UPDATE"))
     if await count_active_admins(db) <= 1:
         raise LastAdminError("last_admin_protected")
 
@@ -272,6 +276,8 @@ async def _guard_can_lose_admin(db: AsyncSession, user_id: str, *, prospective_c
         return  # not currently an effective admin
     if ADMIN_CODE in prospective_codes:
         return  # will remain an admin
+    if uses_ruoyi():
+        await db.execute(text("SELECT role_id FROM ruoyi.sys_role WHERE role_key='admin' FOR UPDATE"))
     if await count_active_admins(db) <= 1:
         raise LastAdminError("last_admin_protected")
 

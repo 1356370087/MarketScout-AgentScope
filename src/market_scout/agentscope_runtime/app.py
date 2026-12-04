@@ -69,6 +69,8 @@ class ASRuntime:
             "storage", lambda: storage.__aexit__(None, None, None)
         )
         try:
+            from market_scout.agentscope_runtime.storage import prepare_development_schema
+            await prepare_development_schema(settings)
             await storage.__aenter__()
             await runtime._start_bus()
         except BaseException:

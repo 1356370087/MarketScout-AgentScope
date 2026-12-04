@@ -1,4 +1,40 @@
 {
+  "IAM_IDENTITY_PROVIDER": {
+    "description": "身份提供方。切换前使用 legacy，若依统一身份使用 ruoyi。",
+    "bootstrap": true, "secret": false, "default": "legacy"
+  },
+  "MARKETSCOUT_OIDC_ISSUER": {
+    "description": "若依认证中心的公开根地址。启用时必填，生产使用无路径的 HTTPS 地址。",
+    "bootstrap": true, "secret": false
+  },
+  "MARKETSCOUT_OIDC_WEB_SECRET": {
+    "description": "第一方 Web 客户端凭据。启用若依时必填，长度为 32 至 72 字节。",
+    "bootstrap": true, "secret": true
+  },
+  "MARKETSCOUT_OIDC_RESOURCE_SECRET": {
+    "description": "业务 API 的令牌内省客户端凭据。启用若依时必填，独立于 Web 客户端。",
+    "bootstrap": true, "secret": true
+  },
+  "OIDC_TOKEN_HASH_PEPPER": {
+    "description": "若依令牌摘要的随机密钥。启用时至少 32 字节，跨重启保持稳定。",
+    "bootstrap": true, "secret": true
+  },
+  "OIDC_SIGNING_KEY_ENCRYPTION_KEY": {
+    "description": "用于加密若依数据库签名私钥的部署密钥。使用 URL-safe Base64 编码的 32 字节随机值。",
+    "bootstrap": true, "secret": true
+  },
+  "RUOYI_REDIS_DATABASE": {
+    "description": "若依在远程 Redis 上的专用逻辑库编号，默认为 2。",
+    "bootstrap": true, "secret": false, "default": "2"
+  },
+  "RUOYI_REDIS_PASSWORD": {
+    "description": "若依 Redis 连接密码。远程服务启用认证时必填。",
+    "bootstrap": true, "secret": true
+  },
+  "RUOYI_INTROSPECTION_PER_MINUTE": {
+    "description": "已验证资源客户端的内省额度，单位为次/分钟，默认 600，须为正整数。",
+    "bootstrap": true, "secret": false, "default": "600"
+  },
   "RESEARCH_EXECUTION_STRATEGY": {
     "description": "研究策略；默认 adaptive，主 Agent 直接研究并按需委派；delegated 使用原有委派流程。仅影响新运行，显式 teams 使用团队协作。",
     "bootstrap": false,

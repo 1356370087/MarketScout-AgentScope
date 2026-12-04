@@ -4,17 +4,25 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Permission, Role, RolePermission
 from ..permissions import validate_permission_codes
 from ..roles import is_system_role_code
+from ..schema_contract import uses_ruoyi
 from . import audit
 
 
 class RoleError(ValueError):
     """Base error for role-management failures."""
+
+
+async def _invalidate_grants(db, role_id):
+    if uses_ruoyi():
+        await db.execute(text("""UPDATE ruoyi.sys_identity_subject s SET auth_version=auth_version+1,update_time=now()
+            FROM ruoyi.sys_user_role a JOIN ruoyi.sys_role r USING(role_id)
+            WHERE r.ms_id=cast(:role AS uuid) AND s.user_id=a.user_id"""), {"role": str(role_id)})
 
 
 @dataclass(frozen=True)
@@ -159,6 +167,7 @@ async def set_role_permissions(
         raise RoleError("system_role_permissions_immutable")
     codes = validate_permission_codes(list(permission_codes))
     permission_ids = set(await _permission_ids_for(db, codes))
+    await _invalidate_grants(db, role.id)
     await db.execute(delete(RolePermission).where(RolePermission.role_id == role.id))
     for perm_id in permission_ids:
         db.add(RolePermission(role_id=role.id, permission_id=perm_id))
@@ -182,6 +191,7 @@ async def delete_role(
         raise RoleError("role_not_found")
     if role.is_system:
         raise RoleError("system_role_not_deletable")
+    await _invalidate_grants(db, role.id)
     await db.delete(role)
     await db.flush()
     await audit.record(

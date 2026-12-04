@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from .settings import get_settings
-from .schema_contract import BUSINESS_SEARCH_PATH
+from .schema_contract import business_search_path
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +35,7 @@ def _build_engine(database_url: str) -> AsyncEngine:
     detected before use rather than surfacing as request errors.
     """
     connect_args = (
-        {"server_settings": {"search_path": BUSINESS_SEARCH_PATH}}
+        {"server_settings": {"search_path": business_search_path()}}
         if database_url.startswith("postgresql+asyncpg:") else {}
     )
     return create_async_engine(database_url, pool_pre_ping=True, future=True, connect_args=connect_args)

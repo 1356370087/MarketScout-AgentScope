@@ -1,0 +1,8 @@
+*
+!deploy
+!deploy/ruoyi
+!deploy/ruoyi/prepare.py
+!src
+!src/**
+**/__pycache__/
+**/*.pyc

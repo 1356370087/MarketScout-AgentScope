@@ -1,0 +1,8 @@
+location = /admin {
+    set $admin_service http://ruoyi-admin-web:80;
+    proxy_pass $admin_service/admin/index.html;
+}
+location /admin/ {
+    set $admin_service http://ruoyi-admin-web:80;
+    proxy_pass $admin_service$request_uri;
+}

@@ -9,12 +9,13 @@ test.describe("self-hosted IAM", () => {
 
   test("logs in through BFF, exposes no JWT, and opens admin control plane", async ({ page, context }) => {
     await page.goto("/login");
-    await page.getByLabel("工作邮箱").fill(email!);
-    await page.getByLabel("密码", { exact: true }).fill(password!);
-    await page.getByRole("button", { name: "进入研究台" }).click();
+    await page.getByLabel(/邮箱/).fill(email!);
+    await page.locator('input[type="password"]').first().fill(password!);
+    await page.getByRole("button", { name: /^(进入研究台|登录并继续)$/ }).click();
     await expect(page).toHaveURL(/\/research\/new$/);
     if ((page.viewportSize()?.width ?? 1440) < 768) {
       await page.getByRole("button", { name: "打开导航" }).click();
+      await expect(page.getByRole("dialog", { name: "导航", exact: true })).toBeVisible();
     }
     const identityResponse = await authenticatedRequest(page).get("/api/iam/auth/me");
     expect(identityResponse.ok()).toBeTruthy();
@@ -33,15 +34,15 @@ test.describe("self-hosted IAM", () => {
     }
     await page.getByRole("link", { name: "成员与权限", exact: true }).click();
     await expect(page.getByRole("heading", { name: "成员与权限" })).toBeVisible();
-    await expect(page.getByText("管理权限不包含读取其他用户的研究内容")).toBeVisible();
+    await expect(page.getByText(email!, { exact: true }).filter({ visible: true }).first()).toBeVisible();
   });
 
   test("creates a real research run when explicitly enabled", async ({ page }) => {
     test.skip(process.env.E2E_RUN_RESEARCH !== "true", "Set E2E_RUN_RESEARCH=true for the paid live model run");
     await page.goto("/login");
-    await page.getByLabel("工作邮箱").fill(email!);
-    await page.getByLabel("密码", { exact: true }).fill(password!);
-    await page.getByRole("button", { name: "进入研究台" }).click();
+    await page.getByLabel(/邮箱/).fill(email!);
+    await page.locator('input[type="password"]').first().fill(password!);
+    await page.getByRole("button", { name: /^(进入研究台|登录并继续)$/ }).click();
     await page.getByLabel("研究问题").fill("请比较 2025 年 PostgreSQL 17 与 16 在 JSON 与查询规划方面的关键变化，并给出可核验来源。");
     await page.getByRole("button", { name: /启动研究/ }).click();
     const capabilities = await (await authenticatedRequest(page).get("/api/research/capabilities")).json();

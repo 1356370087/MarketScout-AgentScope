@@ -2,6 +2,7 @@ import "server-only";
 
 import { createHash } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
+import { oidcEnabled, requestTokens } from "./oidc";
 
 export const ACCESS_COOKIE = "odr.access";
 export const REFRESH_COOKIE = "odr.refresh";
@@ -76,6 +77,7 @@ export function refreshInProgressResponse(status: 409 | 503 = 409): NextResponse
 }
 
 async function performRefresh(refresh: string): Promise<RefreshResult> {
+  if (oidcEnabled()) return requestTokens({ grant_type: "refresh_token", refresh_token: refresh });
   const upstream = await fetch(new URL("/auth/refresh", backendOrigin), {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -90,10 +92,18 @@ async function performRefresh(refresh: string): Promise<RefreshResult> {
 export async function refreshSession(request: NextRequest): Promise<RefreshResult> {
   const refresh = request.cookies.get(REFRESH_COOKIE)?.value;
   if (!refresh) return null;
-  const key = createHash("sha256").update(refresh).digest("hex");
+  const key = createHash("sha256").update(refresh).update("\0").update(request.cookies.get(CSRF_COOKIE)?.value || "").digest("hex");
   const active = refreshFlights.get(key);
   if (active) return active;
-  const flight = performRefresh(refresh).finally(() => refreshFlights.delete(key));
+  const flight = performRefresh(refresh).then(pair => {
+    // A late sibling can still present the previous HttpOnly cookie after the
+    // provider committed its one-use rotation. Replay the result to that browser.
+    if (oidcEnabled() && pair && pair !== "in_progress") {
+      const expiry = setTimeout(() => refreshFlights.delete(key), 5000);
+      expiry.unref?.();
+    } else refreshFlights.delete(key);
+    return pair;
+  }, error => { refreshFlights.delete(key); throw error; });
   refreshFlights.set(key, flight);
   return flight;
 }
@@ -126,12 +136,12 @@ async function callUpstream(request: NextRequest, target: URL, accessToken: stri
   return fetch(target, init);
 }
 
-export async function authenticatedProxy(request: NextRequest, upstreamPath: string): Promise<NextResponse> {
+export async function authenticatedProxy(request: NextRequest, upstreamPath: string, origin = backendOrigin): Promise<NextResponse> {
   const localDevBypass = localDevAuthBypassEnabled();
   if (!localDevBypass && !["GET", "HEAD", "OPTIONS"].includes(request.method) && !csrfValid(request)) {
     return NextResponse.json({ detail: "csrf_validation_failed" }, { status: 403 });
   }
-  const target = new URL(upstreamPath, backendOrigin);
+  const target = new URL(upstreamPath, origin);
   target.search = request.nextUrl.search;
   const streamingBody = request.headers.get("content-type")?.toLowerCase().startsWith("multipart/form-data") ?? false;
   const body = ["GET", "HEAD"].includes(request.method)

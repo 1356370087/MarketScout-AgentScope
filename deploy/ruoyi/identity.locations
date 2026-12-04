@@ -1,0 +1,17 @@
+location ~ ^/(?:\.well-known/|oauth2/|auth/interaction/|auth/status$) {
+    set $identity_service http://ruoyi-identity:9099;
+    proxy_pass $identity_service$request_uri;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    access_log off;
+}
+location ~ ^/(?:auth-center/|admin/assets/) {
+    set $admin_service http://ruoyi-admin-web:80;
+    proxy_pass $admin_service$request_uri;
+}
+location = /api/auth/oidc/callback {
+    access_log off;
+    proxy_pass http://research_frontend;
+    proxy_set_header Host $http_host;
+}
