@@ -41,6 +41,7 @@ class EvalCase(Contract):
     category: str
     tags: list[str] = Field(default_factory=list)
     configuration: dict[str, Any] = Field(default_factory=dict)
+    source_selection: dict[str, Any] | None = Field(default=None, exclude_if=lambda v: v is None)
     reference_outputs: dict[str, Any] = Field(default_factory=dict)
     graders: list[GraderSpec] = Field(min_length=1)
     tools: list[FixtureTool] = Field(default_factory=list)

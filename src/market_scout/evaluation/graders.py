@@ -201,7 +201,36 @@ def check_budget(case, trial, p):
     return value <= p["maximum"], "usage.research." + p["dimension"]
 
 
+def check_context_outcome(case, trial, p):
+    from .context_replay import fact_value
+    report = trial.outputs.get("final_report")
+    if not isinstance(report, str):
+        raise Unobservable("report_missing")
+    if p.get("source"):
+        records = trial.outputs.get("evidence_registry", [])
+        if trial.outputs.get("result", {}).get("status") != "success" or not any(
+                r.get("source_url")==p["source"] and r.get("security_status")=="accepted" for r in records):
+            return False, "completed_report_with_admitted_current_source_required"
+    if p.get("format_version",1)>=2:
+        from .report_fields import matches_final_fields
+        return matches_final_fields(report,p)
+    fields = {"采用值":("value_with_unit",p["value"]), "适用范围":("scope",p["scope"]), "未披露":("undisclosed",p["unknown"])}
+    observed = {}
+    for line in report.splitlines():
+        line = re.sub(r"[*_`]", "", line).strip().lstrip("-• ").strip()
+        label = re.match(r"^(采用值|适用范围|未披露)\s*[:：]\s*(.+)", line)
+        if label:
+            content = re.split(r"[（(]\s*\[|\[|[。；;]", label[2], maxsplit=1)[0].strip()
+            field = label[1]
+            value = fact_value(fields[field][0],content)
+            if field in observed and observed[field] != value:
+                return False, "contradictory_final_answers"
+            observed[field] = value
+    return all(observed.get(label) == fact_value(kind, expected) for label,(kind,expected) in fields.items()), "outputs.final_report"
+
+
 CODE_GRADERS = {
+    "context_outcome": check_context_outcome,
     "state": check_state,
     "field": check_field,
     "report": check_report,

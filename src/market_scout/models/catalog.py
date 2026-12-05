@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import json
 from typing import Any
 
 import httpx
@@ -126,6 +127,22 @@ def validate_model_catalog(
             raise ModelCatalogError("litellm_model_price_unknown:" + ",".join(unpriced))
 
 
+def public_route_identities(payload):
+    """Credential-free deployment identities for qualifying a measured model combination."""
+    routes = {}
+    for row in payload.get("data") or payload.get("models") or payload.get("model_list") or []:
+        if not isinstance(row, Mapping):
+            continue
+        params = row["litellm_params"] if isinstance(row.get("litellm_params"), Mapping) else {}
+        info = row["model_info"] if isinstance(row.get("model_info"), Mapping) else {}
+        name = row.get("model_name") or info.get("model_name")
+        if name:
+            routes.setdefault(name, []).append({"upstream":params.get("model"), "deployment_id":info.get("id"),
+                "base_model":info.get("base_model"), "api_version":params.get("api_version"),
+                "reasoning_effort":params.get("reasoning_effort")})
+    return {name:sorted(values,key=lambda item:json.dumps(item,sort_keys=True)) for name,values in routes.items()}
+
+
 class LiteLLMModelCatalogClient:
     """Read the Proxy model catalog with a restricted control-plane credential."""
 
@@ -146,6 +163,7 @@ class LiteLLMModelCatalogClient:
             timeout=30,
         )
         self._owns_client = client is None
+        self.public_routes = {}
 
     async def load(self) -> dict[str, ModelCatalogEntry]:
         """Fetch and parse the authoritative LiteLLM model catalog."""
@@ -154,7 +172,9 @@ class LiteLLMModelCatalogClient:
         payload = response.json()
         if not isinstance(payload, Mapping):
             raise ModelCatalogError("litellm_model_info_invalid_shape")
-        return parse_model_info(payload)
+        catalog = parse_model_info(payload)
+        self.public_routes = public_route_identities(payload)
+        return catalog
 
     async def aclose(self) -> None:
         """Close an internally owned HTTP connection pool."""

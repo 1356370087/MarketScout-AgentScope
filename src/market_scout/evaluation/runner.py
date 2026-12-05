@@ -116,7 +116,7 @@ async def frozen_catalog(values, *, production=False):
     finally:
         await client.aclose()
     names = sorted(
-        {v[field] for v in values for field, _, _ in ROLES.values()} | {judge.model}
+        {v[field] for v in values for field, _, _ in ROLES.values() if v.get(field)} | {judge.model}
     )
     if production:
         names = sorted({*names, "if-fallback-v1"})
@@ -238,6 +238,11 @@ async def run_dataset(
     budget_usd=20,
     case_ids=None,
     model=None,
+    context_controls=None,
+    budget_ledger=None,
+    first_repeat=0,
+    as_of=None,
+    isolated_runtime_directory=None,
 ):
     if trials < 1 or judge_repeats < 1 or budget_usd <= 0:
         raise ValueError("positive_trials_repeats_and_budget_required")
@@ -254,6 +259,15 @@ async def run_dataset(
     results = []
     try:
         configs = {case.id: configuration(case, mode, model=model) for case in cases}
+        if context_controls is not None:
+            if mode != "fixed" or set(context_controls) - {
+                "context_compression_strategy", "research_context_target_tokens", "model_context_window_overrides",
+                "research_model_max_tokens", "message_summary_model_max_tokens", "compression_model_max_tokens",
+                "quality_evaluation_model_max_tokens", "final_report_model_max_tokens"
+            }:
+                raise ValueError("invalid context experiment controls")
+            for config in configs.values():
+                config.update(context_controls)
         catalog = (
             await frozen_catalog(list(configs.values()), production=True)
             if mode == "live"
@@ -272,6 +286,7 @@ async def run_dataset(
             "catalog": catalog,
             "mode": mode,
             "trials": trials,
+            **({"first_repeat": first_repeat} if first_repeat else {}),
             "judge_repeats": judge_repeats,
             "budget_usd": budget_usd,
             "case_ids": [c.id for c in cases],
@@ -290,7 +305,7 @@ async def run_dataset(
             else {}
         )
         conditions["as_of"] = (
-            previous.get("as_of") or datetime.now(UTC).date().isoformat()
+            previous.get("as_of") or as_of or datetime.now(UTC).date().isoformat()
         )
         if (
             manifest.exists()
@@ -299,9 +314,9 @@ async def run_dataset(
             raise ValueError("experiment_conditions_changed_use_new_directory")
         write_json(manifest, conditions)
         write_json(directory / "dataset.json", dataset.model_dump(mode="json"))
-        budget = ExperimentBudget(directory, round(budget_usd * 1_000_000))
+        budget = budget_ledger if budget_ledger is not None else ExperimentBudget(directory, round(budget_usd * 1_000_000))
         for case in cases:
-            for repeat in range(trials):
+            for repeat in range(first_repeat, first_repeat + trials):
                 trial_id = f"{case.id}-{repeat:03d}"
                 destination = directory / "trials" / (trial_id + ".json")
                 if destination.exists():
@@ -343,7 +358,9 @@ async def run_dataset(
                     )
                     values = {**configs[case.id], "max_run_cost_micro_usd": cap}
                     fixture = (
-                        FixtureEnvironment(case, directory / "environments" / trial_id)
+                        FixtureEnvironment(case, Path(isolated_runtime_directory) / "fixtures" if isolated_runtime_directory
+                                           else directory / "environments" / trial_id,
+                                           context_windows=(context_controls or {}).get("model_context_window_overrides"))
                         if mode == "fixed"
                         else None
                     )
@@ -376,10 +393,14 @@ async def run_dataset(
                         trial.run_id, trial.outputs = await run_native_question(
                             [{"role": "user", "content": case.question}],
                             {"configurable": public_config},
-                            runs_dir=directory / "runtime" / trial_id,
+                            runs_dir=(Path(isolated_runtime_directory) / "run" if isolated_runtime_directory
+                                      else directory / "runtime" / trial_id),
                             timeout=values.get("run_deadline_seconds", 1800),
                             resource_provider=fixture.resources if fixture else None,
                             interactions=case.interactions if fixture else (),
+                            **({"source_selection":case.source_selection} if case.source_selection is not None else {}),
+                            **({"restart_on_source": case.tools[0].responses[0]["match"]["url"]}
+                               if context_controls is not None and case.category == "resume" else {}),
                             trusted_configuration={
                                 **trusted,
                                 "model_catalog_snapshot": catalog,
@@ -399,6 +420,15 @@ async def run_dataset(
                         trial.observed_state_complete = True
                     view = trial.outputs["evaluation_snapshot"]
                     trial.usage["research"] = research_usage(view)
+                    if context_controls and "context-ab-v2" in case.tags and case.category == "constraint":
+                        from .graders import trace
+                        reached = any(item.get("name") == "fetch_url" for item in trace(trial, require_complete=False))
+                        trial.outputs["research_fetch_observed"] = reached
+                        if not reached:
+                            trial.outputs["evaluation_error"] = "constraint_case_did_not_reach_research_fetch"
+                    if (context_controls and not trial.usage["research"]["model_calls"] and
+                            trial.outputs.get("result", {}).get("error") in {"FileNotFoundError", "OperationalError", "ConnectionError"}):
+                        trial.outputs["evaluation_error"] = "context_infrastructure_before_model_execution"
                     budget.settle(
                         trial_id + ":research", trial.usage["research"]["budget"]
                     )

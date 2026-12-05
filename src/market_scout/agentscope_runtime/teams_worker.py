@@ -42,6 +42,8 @@ class TeamsWorkers(TeamWorkers):
         from market_scout.configuration import Configuration
         from market_scout.tasks.state import TaskSnapshot
 
+        from .context_capture import record_dispatch
+        await record_dispatch(self.recovery, assignment.task_id)
         cfg = Configuration.from_runnable_config(self.researcher.config_provider())
         await self.team.command(
             "task:" + assignment.task_id,

@@ -208,6 +208,17 @@ class ResearchPipeline:
             raise ValueError("deny requires a pending report time or cost request")
         if pending is None or pending.id != decision_id:
             raise ValueError("stale research decision")
+        if pending.payload.get("context_conflict") and action != "cancel":
+            if action != "answer" or not feedback.strip():
+                raise ValueError("context conflict requires an explicit answer")
+            from .context_authority import resolve_conflict
+            state = self.state.model_copy(deep=True)
+            resolve_conflict(state, pending, feedback)
+            state.decisions[decision_id] = receipt
+            state.pending, state.status, state.inflight = None, "ready", None
+            state.revision_count += 1
+            await self._commit(state)
+            return
         if action == "answer" and pending.stage != "clarify_with_user":
             raise ValueError("answer is only valid for clarification")
         if action in {"answer", "revise"} and not feedback.strip():
@@ -248,7 +259,8 @@ class ResearchPipeline:
                     state.coverage_contract["source_selection"] = selection
         if feedback:
             state.feedback.append(feedback)
-            state.messages.append(UserMsg("user", feedback))
+            metadata = {"research_decision": action} if "context_requirements" in state.application else {}
+            state.messages.append(UserMsg("user", feedback, metadata=metadata))
         if action == "cancel":
             state.status = "cancelled"
         elif action == "revise":
@@ -424,6 +436,13 @@ class ResearchPipeline:
                     raise
                 except Exception as exc:
                     from .execution_budget import ReportTimeApprovalPending
+                    from .segmented_context import ContextWindowExhausted
+
+                    if isinstance(exc, ContextWindowExhausted):
+                        working.status, working.inflight, working.error = "failed", None, str(exc)
+                        working.completion_outcome = {"action": "terminate", "reason": str(exc), "gaps": [str(exc)]}
+                        await self._commit(working)
+                        raise
 
                     if isinstance(exc, ReportTimeApprovalPending):
                         working.inflight, working.status = None, "waiting"

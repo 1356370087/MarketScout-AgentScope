@@ -137,6 +137,7 @@ class RecoverySession:
         self.task_id = ContextVar("recovery_task", default="pipeline")
         self.counters = {}
         self.problem = None
+        self.contract_version = snapshot.application.get("configuration", {}).get("contract", {}).get("metadata", {}).get("run_config_schema_version", 0)
         self.current_command = None
         self.current_limits = None
         self.approval_applier = approval_applier
@@ -232,11 +233,17 @@ class RecoverySession:
             if identity.get("kind") == "intelligence":
                 from market_scout.intelligence.authorization import check_run_identity
                 await check_run_identity(identity)
+            request = stable_input(payload)
+            if self.contract_version >= 32:
+                from .tool_order import ordered_request
+                # HTTP/SDK envelopes have volatile IDs. Tool arguments are business
+                # inputs, including a nested ID or timestamp supplied by the caller.
+                request = payload if kind == "tool" else ordered_request(kind,request)
             record = await self.store.begin_operation(
                 self.lease,
                 key,
                 kind,
-                stable_input(payload),
+                request,
                 replay_safe=replay_safe,
                 reserve=reserve,
                 observation={"task_id": self.task_id.get(),
@@ -524,14 +531,12 @@ class RecoverySession:
                 )
             if (
                 result.error
-                and not safe
+                and (not safe or receipted_fetch)
                 and result.error.error_type.value not in rejected_before_execution
                 and not (tool.name in GATEWAY_WEB_TOOLS and result.confirmed_outcome)
             ):
                 # A failed response does not prove that an external write failed.
-                await self.store.begin_operation(
-                    self.lease, key, "tool", {"name": tool.name, "arguments": arguments}
-                )
+                await self.store.quarantine_operation(self.lease, key)
             output = result.result.output if result.result else None
             if isinstance(output, BaseModel):
                 output = output.model_dump(mode="json")
@@ -553,8 +558,12 @@ class RecoverySession:
         from market_scout.agentscope_runtime.gateway_ledger import (
             GATEWAY_WEB_TOOLS,
         )
+        receipted_fetch = (self.contract_version >= 32 and tool.name == "fetch_url"
+                           and tool.effect is ToolEffect.READ_ONLY and getattr(tool,"receipted_fetch",False))
         if tool.name in GATEWAY_WEB_TOOLS:
-            safe = False
+            # Only a fenced receiver can resolve a lost host response. Its physical
+            # journal still quarantines an unconfirmed outgoing HTTP request.
+            safe = receipted_fetch
         # 远区派发的工具由 Gateway 侧统一计费；宿主回执不再重复预留 tool_calls。
         reserve = {"tool_calls": 1} if bill else None
         if bill and tool.name in {"fetch_url", "fetch_webpage", "web_research"}:

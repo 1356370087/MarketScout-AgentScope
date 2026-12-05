@@ -20,7 +20,7 @@ from market_scout.quality.policy import (
 
 # v21 pins report time authorization, delivery-driven closing and owned tool
 # assessment. Existing v20 and older runs retain their original contracts.
-RUN_CONFIG_SCHEMA_VERSION = 30
+RUN_CONFIG_SCHEMA_VERSION = 32
 # Oldest frozen run contract still resumable. Older schemas changed the
 # contract in ways that cannot be reconstructed from the persisted manifest.
 RUN_CONFIG_MIN_RESUMABLE_SCHEMA_VERSION = 7
@@ -218,7 +218,8 @@ RUN_CONFIG_FROZEN_FIELDS_V16 = RUN_CONFIG_FROZEN_FIELDS
 RUN_CONFIG_FROZEN_FIELDS_V17 = (*RUN_CONFIG_FROZEN_FIELDS, *sorted(_V17_ONWARD_FROZEN_FIELDS))
 RUN_CONFIG_FROZEN_FIELDS = (*RUN_CONFIG_FROZEN_FIELDS_V17, "report_time_reserve_ratio")
 RUN_CONFIG_FROZEN_FIELDS_V21 = RUN_CONFIG_FROZEN_FIELDS
-RUN_CONFIG_FROZEN_FIELDS = (*RUN_CONFIG_FROZEN_FIELDS_V21, "research_execution_strategy", "skills")
+RUN_CONFIG_FROZEN_FIELDS_V30 = (*RUN_CONFIG_FROZEN_FIELDS_V21, "research_execution_strategy", "skills")
+RUN_CONFIG_FROZEN_FIELDS = (*RUN_CONFIG_FROZEN_FIELDS_V30, "context_compression_strategy")
 RUN_CONFIG_FROZEN_FIELDS_V15 = tuple(
     name for name in RUN_CONFIG_FROZEN_FIELDS_V16 if name not in _V16_ONWARD_FROZEN_FIELDS
 )
@@ -539,6 +540,9 @@ class Configuration(BaseModel):
     research_efficiency_mode: Literal["baseline", "bounded"] = Field(default="bounded", description="新运行默认启用有界补证与运行内复用；baseline 仅用于对照验收。")
     max_supplement_rounds: int = Field(default=2, ge=0, le=10, description="每项需求在初次研究后最多补证的轮数，默认 2；达到上限后保留已准入结论和缺口。")
     max_no_progress_rounds: int = Field(default=2, ge=1, le=10, description="连续无新增证据或检查范围的轮数上限，默认 2；跨任务与恢复累计。")
+    context_compression_strategy: Literal["rolling_v1", "segmented_v2"] = Field(
+        default="rolling_v1", description="新研究的上下文策略，默认 rolling_v1。segmented_v2 使用原文归档和独立分段摘要，创建后冻结。"
+    )
     research_context_target_tokens: int = Field(default=24_000, ge=1024, description="研究上下文目标 Token 数，默认 24000；提前触发原生压缩，保留任务约束和证据引用。")
     handoff_context_target_tokens: int = Field(default=8_000, ge=1024, description="交接压缩的输入目标 Token 数，默认 8000；完整证据仍独立保留。")
     max_run_model_calls: Optional[int] = Field(default=None, ge=1)
@@ -2426,6 +2430,8 @@ class Configuration(BaseModel):
             values["report_time_reserve_ratio"] = 1.0
         if frozen and metadata.get("run_config_schema_version", RUN_CONFIG_SCHEMA_VERSION) < 22:
             values["research_execution_strategy"] = "delegated"
+        if frozen and metadata.get("run_config_schema_version", RUN_CONFIG_SCHEMA_VERSION) < 31:
+            values["context_compression_strategy"] = "rolling_v1"
         values["quality_evaluation_rigor"] = rigor
         # Explicit env-var overrides for fields with non-standard env names
         if not platform_runtime.enabled() and config_environment.get("MEM0_PROVIDER") and "memory_provider" not in (configurable or {}):
@@ -2483,6 +2489,8 @@ def frozen_run_config_values(config: RuntimeConfig) -> dict[str, Any]:
         if schema_version == 17
         else RUN_CONFIG_FROZEN_FIELDS_V21
         if schema_version < 22
+        else RUN_CONFIG_FROZEN_FIELDS_V30
+        if schema_version < 31
         else RUN_CONFIG_FROZEN_FIELDS
     )
     return {
@@ -2513,6 +2521,8 @@ def run_config_fingerprint(config: RuntimeConfig) -> str:
         payload["research_skill_snapshot"] = config.get("metadata", {}).get("research_skill_snapshot")
     if payload["schema_version"] >= 24:
         payload["observation_manifest"] = config.get("metadata", {}).get("observation_manifest")
+    if payload["schema_version"] >= 31:
+        payload["context_policy"] = config.get("metadata", {}).get("context_policy")
     encoded = json.dumps(
         payload,
         ensure_ascii=False,
@@ -2577,6 +2587,8 @@ def freeze_run_config(
             if schema_version == 17
             else RUN_CONFIG_FROZEN_FIELDS_V21
             if schema_version < 22
+            else RUN_CONFIG_FROZEN_FIELDS_V30
+            if schema_version < 31
             else RUN_CONFIG_FROZEN_FIELDS
         )
         missing = [
@@ -2649,5 +2661,7 @@ def freeze_run_config(
     )
     from market_scout.skills.runtime import skill_snapshot
     metadata["research_skill_snapshot"] = skill_snapshot(resolved_config.skills)
+    from market_scout.agentscope_runtime.context_policy import policy_manifest
+    metadata["context_policy"] = policy_manifest(resolved_config.context_compression_strategy)
     metadata["run_config_fingerprint"] = run_config_fingerprint(frozen)
     return frozen

@@ -14,13 +14,6 @@
 .composer-selected-docs > span { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; border: 1px solid var(--line); padding: 5px 8px; border-radius: 8px; font-size: 12px; background: var(--panel); }
 .composer-selected-docs b { min-width: 0; overflow-wrap: anywhere; font-weight: 400; }
 .composer-selected-docs button { display: grid; place-items: center; border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 3px; }
-.composer-config-summary { display: flex; flex-wrap: wrap; gap: 6px 18px; padding: 12px 18px; margin: 0; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
-.composer-config-summary > div { display: flex; gap: 6px; align-items: center; min-width: 0; }
-.composer-config-summary dd { margin: 0; color: var(--text); overflow-wrap: anywhere; }
-.research-composer .composer-template-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.research-composer .composer-template-row button { align-items: flex-start; white-space: normal; min-width: 0; padding: 12px; }
-.composer-template-row button > span { display: grid; gap: 5px; text-align: left; }
-.composer-template-row small { line-height: 1.7; font-size: 11px; color: var(--muted); }
 @media (max-width: 1199px) {
   .document-table-selectable .document-table-head { display: none; }
   .document-table-selectable .document-table-row { grid-template-columns: 22px minmax(0,1fr) auto; padding: 14px; }
@@ -29,8 +22,6 @@
   .document-table-selectable .document-actions { grid-column: 3; grid-row: 2 / 4; }
 }
 @media (max-width: 560px) {
-  .research-composer .composer-template-row { grid-template-columns: 1fr; }
-  .composer-template-row small { display: none; }
   .document-table-selectable .document-status { grid-column: 2; }
   .document-table-selectable .document-actions { grid-row: 3 / 5; }
 }

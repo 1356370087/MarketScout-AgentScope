@@ -246,6 +246,22 @@ async def authorize_document_version(
     return access
 
 
+async def readable_context_documents(user_id: str, generations: dict[str, str]) -> set[str]:
+    """Revalidate a frozen context's document-version pairs in one authorized query."""
+    if not generations:
+        return set()
+    pool = await get_document_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"""SELECT d.id FROM unnest($1::uuid[], $2::uuid[]) AS frozen(document_id, generation_id)
+                JOIN research_documents d ON d.id=frozen.document_id
+                JOIN research_document_generations g ON g.document_id=d.id AND g.id=frozen.generation_id
+                WHERE d.deleted_at IS NULL AND {document_read_sql('$3')}""",
+            list(generations), list(generations.values()), document_owner_id(user_id),
+        )
+    return {str(row["id"]) for row in rows}
+
+
 async def record_audit(
     *,
     actor_id: str,

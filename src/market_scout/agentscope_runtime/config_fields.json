@@ -1294,6 +1294,11 @@
     "target": "RunConfig.research.max_no_progress_rounds",
     "handling": "原生运行级效率策略，冻结并恢复"
   },
+  "context_compression_strategy": {
+    "group": "context",
+    "target": "RunConfig.context.context_compression_strategy",
+    "handling": "运行创建时冻结压缩策略，存量运行沿用原始策略"
+  },
   "research_context_target_tokens": {
     "group": "research",
     "target": "RunConfig.research.research_context_target_tokens",

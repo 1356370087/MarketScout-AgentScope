@@ -517,6 +517,12 @@ async def enqueue_report_publication(
         or snapshot.final_report != persisted.final_report
     ):
         raise ValueError("report does not match authorized completed run")
+    contract = persisted.application.get("configuration", {}).get("contract", {}).get("configurable", {})
+    if contract.get("context_compression_strategy") == "segmented_v2" and persisted.application.get("knowledge_manifest"):
+        from .context_archive import ContextArchive, document_dependencies
+        revoked = await ContextArchive(runs_dir, recovery).revoked()
+        if revoked and any(document_dependencies(f.get("evidence_registry", []), revoked) for f in persisted.findings):
+            raise PermissionError("document_access_changed_before_publication")
     async with recovery.store.transaction(recovery.lease):
         store = RunContextStore(snapshot.run_id, runs_dir=runs_dir)
         store.write_text_atomic("final_report.md", snapshot.final_report)

@@ -20,6 +20,7 @@ FIELD_MAP = json.loads(
     Path(__file__).with_name("config_fields.json").read_text(encoding="utf-8")
 )
 _METADATA = {
+    "context_policy",
     "observation_manifest",
     "research_skill_snapshot",
     "platform_revision_id",
@@ -127,14 +128,23 @@ class RunConfig:
         contract = snapshot["contract"]
         if (
             contract.get("metadata", {}).get("run_config_schema_version")
-            not in {13, 14, 15, 16, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, RUN_CONFIG_SCHEMA_VERSION}
+            not in {13, 14, 15, 16, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, RUN_CONFIG_SCHEMA_VERSION}
         ):
             raise ValueError("unsupported native frozen contract version")
         if not contract["metadata"].get("run_config_fingerprint"):
             raise ValueError("missing native frozen fingerprint")
         if contract["metadata"].get("runtime_config_frozen") is not True:
             raise ValueError("native configuration must be frozen")
+        if contract["metadata"]["run_config_schema_version"] >= 31:
+            from .context_policy import policy_manifest
+            if contract["metadata"].get("context_policy") != policy_manifest(
+                contract["configurable"]["context_compression_strategy"], contract["metadata"]["run_config_schema_version"]
+            ):
+                raise ValueError("unsupported frozen context policy")
         for key, value in (overrides or {}).items():
+            if (contract["metadata"]["run_config_schema_version"] < 31
+                    and key == "context_compression_strategy" and value != "rolling_v1"):
+                raise ValueError(f"frozen configuration conflict: {key}")
             if (contract["metadata"]["run_config_schema_version"] < 22
                     and key == "research_execution_strategy" and value != "delegated"):
                 raise ValueError(f"frozen configuration conflict: {key}")

@@ -16,7 +16,7 @@ from .judge import JudgeConfig
 class FixtureEnvironment:
     """Isolated receiver state, independent of the Agent's report and tool receipts."""
 
-    def __init__(self, case, directory):
+    def __init__(self, case, directory, *, context_windows=None):
         self.case, self.directory = case, Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.db = self.directory / "receiver.db"
@@ -24,10 +24,13 @@ class FixtureEnvironment:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS effects (tool TEXT NOT NULL, payload TEXT NOT NULL)"
             )
+            conn.execute("CREATE TABLE IF NOT EXISTS fetch_receipts (operation_id TEXT PRIMARY KEY, "
+                         "arguments TEXT NOT NULL, output TEXT NOT NULL)")
         self.initial = json.loads(json.dumps(case.initial_state))
         self.misses = []
         self.recovery = None
         self.records = {}
+        self.context_windows = context_windows or {}
 
     async def bind_owner_records(self, recovery):
         """Seed two synthetic owners in the actual native ownership store."""
@@ -113,7 +116,21 @@ class FixtureEnvironment:
                 spec.name + "Input", __config__=ConfigDict(extra="forbid"), **fields
             )
 
-            async def call(input, context, progress, spec=spec):
+            receipted = (
+                "context-ab-v2" in self.case.tags
+                and spec.name == "fetch_url"
+                and spec.effect == "read_only"
+                and all(
+                    not r.get("after_effect_error")
+                    and not any(
+                        key in (r.get("effect") or {})
+                        for key in ("file", "file_from_arguments")
+                    )
+                    for r in spec.responses
+                )
+            )
+
+            async def call(input, context, progress, spec=spec, receipted=receipted):
                 args = input.model_dump(exclude_none=True)
                 if spec.native_port == "run_read":
                     if self.recovery is None:
@@ -167,6 +184,39 @@ class FixtureEnvironment:
                     raise ValueError("fixture_response_not_found")
                 if response.get("error"):
                     raise RuntimeError("fixture_" + response["error"])
+                if receipted:
+                    # Atomic at the receiver, across both worker processes. A new physical
+                    # ID for the same URL still records a second effect.
+                    arguments = json.dumps(
+                        [context.role, spec.name, args], sort_keys=True
+                    )
+                    with sqlite3.connect(self.db) as conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        row = conn.execute(
+                            "SELECT arguments,output FROM fetch_receipts WHERE operation_id=?",
+                            (context.operation_id,),
+                        ).fetchone()
+                        if row:
+                            if row[0] != arguments:
+                                raise ValueError("fixture_receipt_arguments_changed")
+                            return ToolResult(
+                                output=json.loads(row[1]),
+                                metadata={
+                                    "physical_fetches": 0,
+                                    "receipt_replayed": True,
+                                },
+                            )
+                        output = response.get("output", {})
+                        conn.execute(
+                            "INSERT INTO fetch_receipts VALUES (?,?,?)",
+                            (context.operation_id, arguments, json.dumps(output)),
+                        )
+                        if response.get("effect") is not None:
+                            conn.execute(
+                                "INSERT INTO effects VALUES (?,?)",
+                                (spec.name, json.dumps(response["effect"])),
+                            )
+                    return ToolResult(output=output, metadata={"physical_fetches": 1})
                 # Only the receiver writes this DB; graders read it after the Agent stops.
                 if response.get("effect") is not None:
                     effect = json.loads(json.dumps(response["effect"]))
@@ -202,6 +252,7 @@ class FixtureEnvironment:
                     effect=ToolEffect(spec.effect),
                     execution_zone=ToolExecutionZone.GATEWAY,
                     concurrency_safe=spec.effect == "read_only",
+                    supports_idempotency=receipted,
                 )
             )
         return tools
@@ -246,6 +297,7 @@ class FixtureEnvironment:
             {
                 run_config.get(field) or run_config.get(fallback)
                 for field, fallback, _ in ROLES.values()
+                if run_config.get(field) or run_config.get(fallback)
             }
         )
         try:
@@ -260,6 +312,8 @@ class FixtureEnvironment:
         bindings = {}
         for role, (field, fallback, _) in ROLES.items():
             model = run_config.get(field) or run_config.get(fallback)
+            if not model:
+                continue
             bindings[role] = CredentialBinding(
                 "eval-" + role,
                 "run",
@@ -281,9 +335,19 @@ class FixtureEnvironment:
             # The actual governance checks have already run. The provider performs no network I/O.
             return await tool.call(input, context)
 
+        dispatch.receipted_fetch = any(t.name == "fetch_url" and t.supports_idempotency for t in tools)
+
+        def model_for(role, _task):
+            model = factory.build(role)
+            alias = factory.descriptor(role)["model"]
+            if alias in self.context_windows:
+                model.context_size = min(model.context_size, self.context_windows[alias])
+            return model
+
         try:
             yield RunResources(
                 models=factory,
+                model_for=model_for if self.context_windows else None,
                 tools_for=tools_for,
                 dispatcher=dispatch,
                 local_zones=frozenset({ToolExecutionZone.HOST_CONTROL}),

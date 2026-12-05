@@ -1,0 +1,73 @@
+/* Base reset, typography, focus, scrollbars and keyframes */
+
+* { box-sizing: border-box; }
+html, body { min-height: 100%; }
+html { background: var(--canvas); }
+body {
+  margin: 0;
+  color: var(--text);
+  background: var(--canvas);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  font-feature-settings: "cv02", "ss01";
+  transition: color .2s ease, background-color .2s ease;
+}
+
+button, input, textarea, select { font: inherit; }
+button, a { -webkit-tap-highlight-color: transparent; }
+button:not(:disabled), a, summary { touch-action: manipulation; }
+button:disabled { cursor: not-allowed; }
+a { color: inherit; text-decoration: none; }
+button { color: inherit; }
+svg { flex-shrink: 0; }
+[hidden] { display: none !important; }
+.mono { font-family: var(--mono); }
+
+:focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; border-radius: var(--r-sm); }
+::selection { color: var(--text); background: color-mix(in srgb, var(--cyan) 22%, transparent); }
+
+/* Thin themed scrollbars */
+* { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted) 42%, transparent) transparent; }
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--muted) 40%, transparent);
+  border: 3px solid transparent;
+  border-radius: 8px;
+  background-clip: padding-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--muted) 60%, transparent);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+*::-webkit-scrollbar-corner { background: transparent; }
+
+.skip-link {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  transform: translateY(-180%);
+  z-index: 100;
+  padding: 10px;
+  color: var(--primary-text);
+  background: var(--primary);
+  border-radius: 8px;
+}
+.skip-link:focus { transform: none; }
+
+.spin { animation: rotate 1s linear infinite; }
+
+@keyframes pulse { 50% { opacity: .45; } }
+@keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+@keyframes insight-rise { from { opacity: 0; transform: translateY(7px); } }
+@keyframes highlight { from { border-color: var(--cyan); background: var(--cyan-dim); } }
+@keyframes rotate { to { transform: rotate(360deg); } }
+@keyframes ui-fade { from { opacity: 0; } }
+@keyframes ui-slide { from { transform: translateX(20px); opacity: 0; } }
+@keyframes activity-spin { to { transform: rotate(360deg); } }
+@keyframes activity-slide { from { transform: translateX(100%); } }
+@keyframes activity-fade { from { opacity: 0; } }

@@ -1,0 +1,128 @@
+/* MarketScout Design Tokens
+ * Quiet neutral analyst workspace with brand emerald accents.
+ */
+
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+  --sans: "IBM Plex Sans", "Noto Sans SC", sans-serif;
+  --mono: "IBM Plex Mono", monospace;
+
+  /* Core palette */
+  --ink: #ffffff;
+  --surface: #ffffff;
+  --surface-2: #f7f7f5;
+  --surface-3: #eeeeeb;
+  --line: #e5e5e1;
+  --line-hot: #cecec8;
+  --text: #202123;
+  --muted: #6f706d;
+
+  /* Brand & semantic accents */
+  --cyan: #18755b;
+  --cyan-bright: #0b5f58;
+  --cyan-dim: #e5f3f0;
+  --brand: var(--cyan);
+  --brand-strong: var(--cyan-bright);
+  --brand-soft: var(--cyan-dim);
+  --brand-gradient: linear-gradient(140deg, #1f8a6c 0%, #0b5f58 100%);
+  --accent: var(--cyan);
+  --amber: #a86612;
+  --warning: var(--amber);
+  --red: #c23b33;
+  --done: #21865f;
+  --chart-blue: #537eb4;
+  --chart-purple: #8a6caa;
+
+  /* Surfaces */
+  --canvas: #ffffff;
+  --sidebar: #f7f7f5;
+  --panel: #ffffff;
+  --panel-raised: #ffffff;
+  --field: #ffffff;
+  --hover: #ececea;
+  --overlay: rgba(32, 33, 35, .28);
+  --primary: #202123;
+  --primary-hover: #09090a;
+  --primary-text: #ffffff;
+  --danger-soft: #fff0ee;
+  --warning-soft: #fff7e8;
+  --success-soft: #eaf6f0;
+  --ambient: rgba(15, 118, 110, .055);
+
+  /* Radii scale */
+  --r-xs: 6px;
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-xl: 20px;
+  --r-pill: 999px;
+
+  /* Type scale */
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-md: 14px;
+  --fs-lg: 15px;
+
+  /* Elevation & focus */
+  --shadow-1: 0 1px 2px rgba(20, 20, 18, .06);
+  --shadow-2: 0 12px 32px rgba(20, 20, 18, .08);
+  --shadow-3: 0 24px 70px rgba(20, 20, 18, .11);
+  --inset-hi: inset 0 1px 0 rgba(255, 255, 255, .5);
+  --glow-cyan: 0 0 0 1px rgba(15, 118, 110, .2), 0 12px 34px rgba(15, 118, 110, .08);
+  --ring-cyan: 0 0 0 3px rgba(15, 118, 110, .13);
+
+  /* Motion */
+  --ease-out: cubic-bezier(.2, .8, .2, 1);
+  --dur-fast: .14s;
+  --dur-base: .2s;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ink: #212121;
+  --surface: #292929;
+  --surface-2: #2f2f2f;
+  --surface-3: #383838;
+  --line: #3c3c3c;
+  --line-hot: #565656;
+  --text: #ececec;
+  --muted: #a6a6a2;
+
+  --cyan: #67c9b7;
+  --cyan-bright: #8ed9cb;
+  --cyan-dim: #213c37;
+  --brand: var(--cyan);
+  --brand-strong: var(--cyan-bright);
+  --brand-soft: var(--cyan-dim);
+  --brand-gradient: linear-gradient(140deg, #27947b 0%, #156657 100%);
+  --accent: var(--cyan);
+  --amber: #e0ae61;
+  --warning: var(--amber);
+  --red: #ff8d86;
+  --done: #7bcba0;
+  --chart-blue: #8ab0e0;
+  --chart-purple: #baa0dc;
+
+  --canvas: #212121;
+  --sidebar: #171717;
+  --panel: #292929;
+  --panel-raised: #303030;
+  --field: #2f2f2f;
+  --hover: #383838;
+  --overlay: rgba(0, 0, 0, .62);
+  --primary: #ececec;
+  --primary-hover: #ffffff;
+  --primary-text: #202123;
+  --danger-soft: #482522;
+  --warning-soft: #44351f;
+  --success-soft: #203a2f;
+  --ambient: rgba(103, 201, 183, .055);
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, .24);
+  --shadow-2: 0 12px 34px rgba(0, 0, 0, .24);
+  --shadow-3: 0 28px 80px rgba(0, 0, 0, .34);
+  --inset-hi: inset 0 1px 0 rgba(255, 255, 255, .035);
+  --glow-cyan: 0 0 0 1px rgba(103, 201, 183, .26), 0 12px 34px rgba(103, 201, 183, .08);
+  --ring-cyan: 0 0 0 3px rgba(103, 201, 183, .15);
+}

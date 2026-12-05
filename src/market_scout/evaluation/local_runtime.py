@@ -57,6 +57,8 @@ def evaluation_state(snapshot):
     return {
         "engine": "agentscope",
         "runtime_status": snapshot.status,
+        "completed_stages": list(getattr(snapshot, "completed", [])),
+        "pending_stage": snapshot.pending.stage if getattr(snapshot, "pending", None) else None,
         "research_brief": snapshot.research_brief,
         "final_report": snapshot.final_report,
         "result": result,
@@ -80,6 +82,8 @@ async def run_native_question(
     resource_provider=None,
     interactions=(),
     trusted_configuration=None,
+    restart_on_source=None,
+    source_selection=None,
 ):
     """Create one native run, await its executor and close all owned resources.
 
@@ -91,6 +95,8 @@ async def run_native_question(
     principal = await evaluation_principal()
     if interactions and resource_provider is None:
         raise ValueError("scripted_approvals_require_isolated_fixture_resources")
+    restarted = False
+    restart_witness = None
     options = {"runs_dir": Path(runs_dir)}
     if resource_provider is not None:
         options["resource_provider"] = resource_provider
@@ -143,6 +149,7 @@ async def run_native_question(
 
     run_id = None
     interaction_error = None
+    completed_interactions = 0
     try:
         if resource_provider is None and config_getenv("EVALUATION_CALLBACK_HOST"):
             from .callbacks import gateway_callbacks
@@ -154,10 +161,26 @@ async def run_native_question(
                     port=int(config_getenv("EVALUATION_CALLBACK_PORT", "2024")),
                 )
             )
-        request = RunRequest(messages=messages, configurable=config["configurable"])
-        run_id = await service.create(request, principal)
+        request = RunRequest(messages=messages, configurable=config["configurable"],
+                             **({"source_selection":source_selection} if source_selection is not None else {}))
+        if not restart_on_source:
+            run_id = await service.create(request, principal)
+        deadline = asyncio.get_running_loop().time() + timeout
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout_at(deadline):
+                if restart_on_source:
+                    from .restart_fixture import run_until_receipt, verify_takeover
+                    restart_witness = await run_until_receipt(
+                        getattr(resource_provider, "__self__", None), runs_dir, restart_on_source, messages, config,
+                        trusted_configuration, timeout,
+                    )
+                    run_id = restart_witness["run_id"]
+                    if "operation_key" in restart_witness:
+                        restart_witness["observed_lease_wait_seconds"] = await verify_takeover(
+                            service.store, principal.user_id, restart_witness)
+                        await service.resume(run_id, principal.user_id, principal=principal)
+                        restarted = True
+                        restart_witness["resumed_pid"] = os.getpid()
                 task = service.tasks.get(run_id)
                 if task is not None:
                     await asyncio.shield(task)
@@ -193,10 +216,13 @@ async def run_native_question(
                         interaction["action"],
                         interaction.get("message", ""),
                     )
+                    completed_interactions += 1
                     task = service.tasks.get(run_id)
                     if task is not None:
                         await asyncio.shield(task)
         except TimeoutError:
+            if run_id is None:
+                raise
             await service.cancel(run_id, principal.user_id)
             snapshot, _ = await service.store.load(run_id, principal.user_id)
             state = await project(snapshot)
@@ -206,13 +232,21 @@ async def run_native_question(
             }
             return run_id, state
         except asyncio.CancelledError:
-            await service.cancel(run_id, principal.user_id)
+            if run_id is not None:
+                await service.cancel(run_id, principal.user_id)
             raise
         snapshot, _ = await service.store.load(run_id, principal.user_id)
         from market_scout.agentscope_runtime.run_config import RunConfig
 
         frozen = RunConfig.restore(snapshot.application["configuration"])
         state = await project(snapshot)
+        if restart_on_source:
+            state["context_restart_completed"] = restarted
+            state["context_restart_witness"] = restart_witness
+            if snapshot.error in {"OperationalError", "FenceLost"}:
+                state["evaluation_error"] = "restart_infrastructure_unavailable"
+        if interactions:
+            state["completed_scripted_interactions"] = completed_interactions
         if interaction_error:
             # A missed scripted control is an observed outcome, not a missing
             # experiment. Keep the native trace and bills without retrying it.

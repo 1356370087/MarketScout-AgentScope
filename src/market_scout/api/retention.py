@@ -140,7 +140,8 @@ class NativeRunRetention:
                 existed = path.exists()
                 if existed:
                     await asyncio.to_thread(shutil.rmtree, path)
-                for table in (self.store.ops, self.store.outbox, self.store.decisions, self.store.cursors, self.store.runs):
+                for table in (self.store.context_segments, self.store.context_blocks, self.store.ops,
+                              self.store.outbox, self.store.decisions, self.store.cursors, self.store.runs):
                     await conn.execute(delete(table).where(table.c.run_id == run_id))
             return {"run_id": run_id, "status": "deleted", "reason": reason,
                     "directory_deleted": existed, "trace_rows_deleted": trace_rows}

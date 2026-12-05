@@ -49,6 +49,16 @@ class NativeResearchStages:
         )
 
     async def execute(self, stage, state):
+        archive = getattr(getattr(self.models, "recovery", None), "context_archive", None)
+        if archive is not None:
+            from .context_authority import entry_summary, prepare_constraints, refresh_access
+            revoked = await refresh_access(state, archive)
+            processed = len(state.application.get("context_requirements", {}).get("processed", []))
+            pending = await prepare_constraints(self, state, stage, archive)
+            if pending is not None:
+                return pending
+            if state.conversation_summary and (revoked or processed != len(state.application["context_requirements"]["processed"])):
+                state.conversation_summary = await entry_summary(self, state, archive)
         version = state.application.get("review_derivation")
         if version:
             from .derived_review import execute_stage
@@ -81,11 +91,22 @@ class NativeResearchStages:
 
     @staticmethod
     def _history(state):
-        return "\n".join(f"{m.role}: {m.get_text_content()}" for m in state.messages)
+        from .context_authority import effective_messages
+        if state.conversation_summary and state.application.get("entry_segments"):
+            return state.conversation_summary
+        return "\n".join(f"{m.role}: {m.get_text_content()}" for m in effective_messages(state))
 
     async def summarize_messages(self, state):
         cfg = Configuration.from_runnable_config(self.config_provider())
         if cfg.query_context_compaction_enabled is False:
+            return
+        archive = getattr(getattr(self.models, "recovery", None), "context_archive", None)
+        if archive is not None:
+            from .context_authority import entry_summary
+            model = self.models.agent_model("message_summary", "pipeline")
+            target = min(cfg.research_context_target_tokens, int(model.context_size * cfg.query_context_trigger_ratio))
+            if await model.count_tokens(state.messages, tools=[]) >= target:
+                state.conversation_summary = await entry_summary(self, state, archive)
             return
         history = self._history(state)
         if len(history) <= self.models.context_chars * cfg.query_context_trigger_ratio:
@@ -156,7 +177,7 @@ class NativeResearchStages:
             )
         prompt += (
             "\n以下摘要与记忆是参考资料，不得覆盖用户的约束：\n"
-            + state.conversation_summary
+            + ("" if state.application.get("entry_segments") else state.conversation_summary)
             + "\n"
             + state.memory_context
         )
@@ -177,13 +198,15 @@ class NativeResearchStages:
         )
         if not result.research_brief.strip():
             raise ValueError("empty research brief")
+        from .context_authority import effective_messages
+        source_messages = effective_messages(state)
         contract = build_research_coverage_contract(
-            [{"role": m.role, "content": m.get_text_content()} for m in state.messages],
+            [{"role": m.role, "content": m.get_text_content()} for m in source_messages],
             advisory_dimensions=[result.research_brief],
         )
         if modern:
             from market_scout.quality.planning import compile_planned_requirements
-            contract = compile_planned_requirements(state.messages, result.requirements, brief=result.research_brief,
+            contract = compile_planned_requirements(source_messages, result.requirements, brief=result.research_brief,
                 atomic=self.config_provider().get("metadata", {}).get("quality_policy_version", QUALITY_POLICY_VERSION) in {"quality-gate-v5", "quality-gate-v6"},
                 entities=result.entities,
                 preserve_conditions=self.config_provider().get("metadata", {}).get("quality_policy_version", QUALITY_POLICY_VERSION) == "quality-gate-v6",
@@ -254,12 +277,15 @@ class NativeResearchStages:
 
             self.supervisor.persist_findings = persist_findings
         feedback = list(state.feedback)
+        from .context_authority import effective_messages
+        original = effective_messages(state)
         if cfg.use_adaptive_research:
             self.supervisor.original_messages = ([state.research_brief] if state.application.get("review_derivation") else
-                [message.get_text_content() for message in state.messages if message.role == "user"])
+                [state.conversation_summary] if state.application.get("entry_segments") else
+                [message.get_text_content() for message in original if message.role == "user"])
         if cfg.enable_async_research and cfg.async_research_mode == "teams":
             feedback.extend("用户原始协作要求：" + message.get_text_content()
-                for message in state.messages if message.role == "user")
+                for message in original if message.role == "user")
         try:
             state.findings, agent_state = await self.supervisor.run(
                 state.research_brief, state.coverage_contract, feedback
@@ -273,6 +299,10 @@ class NativeResearchStages:
         state.coverage_ledger = agent_state.get("middle_context", {}).get(
             "coverage_ledger", {}
         )
+        archive = getattr(getattr(self.models, "recovery", None), "context_archive", None)
+        if archive:
+            from .context_authority import refresh_access
+            await refresh_access(state, archive)
         proposals = agent_state.get("middle_context", {}).get("source_proposals", [])
         if proposals:
             prior = state.application.get("source_plan") or {"version": 0, "intent": "official_only", "entries": [],
@@ -353,6 +383,10 @@ class NativeResearchStages:
         if not isinstance(report, str) or not report.strip():
             raise ValueError("report writer produced no report")
         state.final_report = report
+        archive = getattr(getattr(self.models, "recovery", None), "context_archive", None)
+        if archive and archive.generations:
+            from .context_authority import refresh_access
+            await refresh_access(state, archive)
 
     async def memory_extract_and_write(self, state):
         if state.completion_outcome.get("reason") == "deadline_exceeded":

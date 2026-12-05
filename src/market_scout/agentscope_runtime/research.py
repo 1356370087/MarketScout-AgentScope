@@ -71,6 +71,11 @@ def build_research_pipeline(
         context_chars=context_chars,
         recovery=recovery,
     )
+    if recovery and Configuration.from_runnable_config(config_provider()).context_compression_strategy == "segmented_v2":
+        if offloader is None:
+            from .context import RunContextOffloader
+            offloader = RunContextOffloader(checkpoint_path.parent.parent, recovery, segmented=True)
+        recovery.context_archive = offloader.archive
     if recovery and not hasattr(recovery, "research_cache"):
         from market_scout.agentscope_runtime.efficiency import ResearchCache
 

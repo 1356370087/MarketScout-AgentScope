@@ -100,6 +100,21 @@ class SQLGatewayLedger:
                 result["deadline_at"] = min(deadline, result.get("deadline_at", deadline))
         return result
 
+    def tool_identity(self, request):
+        identity = {
+            "task_id": request.task_id,
+            "stage": request.stage,
+            "tool_name": request.tool_name,
+        }
+        if (
+            request.tool_name == "fetch_url"
+            and getattr(self.recovery, "contract_version", 0) >= 32
+        ):
+            if not request.request_digest:
+                raise ValueError("gateway_fetch_request_digest_required")
+            identity["request_digest"] = request.request_digest
+        return identity
+
     async def reserve_tool(self, request):
         """Gateway 执行的工具在 SQL 权威记一次 tool_calls（含抓取维度）。
 
@@ -128,11 +143,7 @@ class SQLGatewayLedger:
             session.lease,
             self.tool_key(request.logical_operation_id),
             "gateway:tool",
-            {
-                "task_id": request.task_id,
-                "stage": request.stage,
-                "tool_name": request.tool_name,
-            },
+            self.tool_identity(request),
             replay_safe=request.idempotent is not False and request.tool_name not in GATEWAY_WEB_TOOLS,
             reserve=reserve,
             partial_fetches=request.fetch_calls is not None,
@@ -167,8 +178,7 @@ class SQLGatewayLedger:
         if row is None:
             return {"found": False}
         # Match the existing reservation contract, including historical runs.
-        expected = digest({"task_id": request.task_id, "stage": request.stage,
-                           "tool_name": request.tool_name})
+        expected = digest(self.tool_identity(request))
         if row["input_digest"] != expected:
             raise RecoveryConflict("gateway tool operation input changed")
         return {"found": True, "outcome": (row["result"] or {}).get("outcome")

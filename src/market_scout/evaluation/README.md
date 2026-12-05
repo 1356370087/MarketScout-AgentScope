@@ -1,5 +1,42 @@
 # 本地 Agent Evals
 
+## 上下文压缩策略配对验收
+
+使用 `context-ab` 比较相同资料、模型角色和预算下的 `rolling_v1` 与 `segmented_v2`。默认数据集含 24 个正式长任务、4 个小试任务和 4 个短任务。下列命令使用同一个输出目录和一个 200 美元总账本。真实模型所需的验收环境文件由部署方提供，需绑定已授权的 LiteLLM 目录、独立验收库和受限服务凭据。
+
+```powershell
+$env:PYTHONPATH = 'src;.'
+$studyDir = '.runs/context-ab'
+$studyEnv = '.runs/context-ab.env'
+uv run python -m market_scout.evaluation context-ab --phase validate --output $studyDir
+uv run python -m market_scout.evaluation --env-file $studyEnv context-ab --phase pilot --output $studyDir
+uv run python -m market_scout.evaluation --env-file $studyEnv context-ab --phase semantic --jobs 4 --output $studyDir
+uv run python -m market_scout.evaluation --env-file $studyEnv context-ab --phase long --jobs 4 --output $studyDir
+uv run python -m market_scout.evaluation --env-file $studyEnv context-ab --phase short --jobs 4 --output $studyDir
+uv run python -m market_scout.evaluation context-ab --phase attest --junit .runs/context-functional.xml --output $studyDir
+uv run python -m market_scout.evaluation context-ab --phase report --output $studyDir
+```
+
+`validate` 免费检查数据和评分器。`pilot` 保留修复前后的各版小试及费用，完整配对后才进入正式阶段。正式运行冻结资料、评分代码、实际模型路由和并发数。每组配对内部交替执行顺序；并行配对在独立进程中执行。再次执行同一阶段复用已结束的结果，未决的付费请求保留额度。回放按累计原文 Token 的相同位置配对，主指标为无回读 F1，允许两次分页回读的结果单列。
+
+`attest` 从指定 JUnit 实际通过的用例生成 AC-01 至 AC-09 的证据，包括独立 Worker 子进程和 PostgreSQL。`report` 输出 `comparison.json` 与 `report.md`。两项主指标均提升至少 5 个百分点、配对区间下界均大于零，且成本、P95、生产窗口和功能验收全部达标时，产生仅对应已验证路由的 `verified-routes.json`。全部 48 组新旧长任务配对均为必需。
+
+若首轮在重启测量阶段缺少证据，可对预先划分的整个重启题组做配对复测。使用下列命令时，`--output` 仍指向原实验，以复用冻结的题目、评分器、模型路由和费用上限。
+
+```powershell
+uv run python -m market_scout.evaluation --env-file $studyEnv context-restart-retest --output $studyDir
+uv run python -m market_scout.evaluation --env-file $studyEnv context-rebuild-probe --output $studyDir
+uv run python -m market_scout.evaluation --env-file $studyEnv context-field-audit --output $studyDir
+```
+
+重启复测对四个任务的两组策略各运行两次，从原长任务预算预留最多 20 美元。独立进程在指定工具回执提交后退出，另一个进程核验回执并等到原租约到期后接管同一 Run。记录包含启动标识、两个进程 ID、工具操作键和等待时间。`restart-process-v2/combined/` 汇总复测的整个重启题组及其余首轮数据，`provenance.json` 列出每份输入的来源和哈希。
+
+原有 rubric 指纹覆盖整个评测 Python 包，增加诊断命令也会改变该指纹。合并时使用同一套冻结题目定义，对纳入的每一组原始输出重新执行确定性评分，并逐项核对分值、判定和依据。`scoring-verification.json` 记录核对数量及共同指纹。任一项变化都会中止合并，原始试验回执另行保留。
+
+分段诊断沿用两个已有任务，将附件拆成较小的成对工具调用与结果。它对两种策略使用相同的原文检查点，检查新版是否真正达到第四次增量压缩并从原文重建。`rebuild-probe/diagnostic.json` 单独记录观察结果。这四次运行合计最多使用原语义阶段预算中的 4 美元。
+
+争议样本复核选取全部业务运行成功、仅未通过 `verified-report` 字段评分的报告。离线评审模型接收相同的金标、报告和引用核验规则，输入中不含策略名和原得分。每份不同报告的额度上限为 0.16 美元，从短任务及复核阶段的原预算预留。`field-audit/audit.json` 记录语义等价判断及报告中的支持片段，正式成绩保持冻结。
+
 统一入口为 `python -m market_scout.evaluation`。研究使用 NativeRuns，Judge 使用独立 SQL 账本。代码、模型和人工评分分别记录，最终任务判定与运行终态、报告质量分开保存。旧的 `tests/run_local_evaluate.py` 仍可使用。
 
 从源码目录运行且尚未安装本项目时，先设置模块路径：PowerShell 使用 `$env:PYTHONPATH = 'src;.'`，Linux/macOS 使用 `export PYTHONPATH=src:.`。下列命令中的 `uv run python` 也可替换为已有项目虚拟环境的 Python。

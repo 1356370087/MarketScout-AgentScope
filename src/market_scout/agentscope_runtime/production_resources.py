@@ -142,6 +142,12 @@ async def prepare_production_config(request, principal):
     config["configurable"]["model_catalog_snapshot"] = freeze_catalog_snapshot(
         catalog, names
     )
+    import os
+    release = os.environ.get("CONTEXT_VERIFIED_ROUTES_PATH")
+    if release and not cfg.model_fallbacks and "context_compression_strategy" not in request.configurable:
+        from .context_policy import matches_promotion, role_aliases
+        if matches_promotion(release,role_aliases(cfg.model_dump()),client.public_routes):
+            config["configurable"]["context_compression_strategy"] = "segmented_v2"
     return config
 
 
@@ -397,6 +403,7 @@ def production_resources(runs_dir, *, launcher_factory=None, worker_task_id=None
                     except ApprovalPendingError:
                         await asyncio.sleep(0.25)
 
+            dispatch.receipted_fetch = True
             launcher = (
                 launcher_factory()
                 if launcher_factory

@@ -755,6 +755,19 @@ class Researcher:
         )
         try:
             final, reason = await _reply(agent, [protected])
+        except ValueError as exc:
+            from .segmented_context import ContextWindowExhausted
+            if not isinstance(exc, ContextWindowExhausted):
+                raise
+            gap = str(exc)
+            if main:
+                from market_scout.completion import CompletionDecision, CompletionPolicyResult
+                raise ResearchTerminated(CompletionPolicyResult(CompletionDecision.TERMINATE, gap, (gap,)),
+                                         [], agent.state.model_dump(mode="json")) from exc
+            return ResearchHandoff(task_id=assignment.task_id, research_topic=assignment.research_topic,
+                requirement_ids=assignment.requirement_ids, compressed_research="上下文不足，以下仅交接已取得的证据。",
+                evidence_registry=list(observations.evidence.values()), assessment={"context_gap": gap},
+                termination=gap, agent_state=agent.state.model_dump(mode="json"))
         finally:
             recovery = getattr(self.models, "recovery", None)
             if recovery and recovery.problem:
@@ -766,6 +779,14 @@ class Researcher:
             )
         await quality_boundary(agent)
         evidence = list(observations.evidence.values())
+        archive = getattr(self.offloader, "archive", None)
+        if archive and archive.generations:
+            from .context_archive import document_dependencies
+            denied = await archive.revoked()
+            allowed = [record for record in evidence if not document_dependencies(record, denied)]
+            if len(allowed) < len(evidence):
+                evidence = allowed
+                completion_summary = "\n".join(r.get("supporting_excerpt", "") for r in allowed) or "原资料已撤权，尚缺证据。"
         if main:
             # Findings remain in this Agent's context; no second model compresses
             # the main Agent's work merely to hand it to a coordinator.

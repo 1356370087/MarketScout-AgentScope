@@ -17,10 +17,14 @@ class RunContextOffloader:
     The factory supplies an authorized run lease; stale owners cannot write.
     """
 
-    def __init__(self, runs_dir, recovery):
+    def __init__(self, runs_dir, recovery, *, segmented=False):
         # Keep model-readable payloads separate from manifests and credentials.
         self.directory = Path(runs_dir) / recovery.lease.run_id / "context" / "offloaded"
         self.recovery = recovery
+        self.archive = None
+        if segmented:
+            from .context_archive import ContextArchive
+            self.archive = ContextArchive(runs_dir, recovery)
 
     async def _write(self, payload):
         name = f"{uuid4().hex}.json"
@@ -39,12 +43,22 @@ class RunContextOffloader:
 
     async def offload_tool_result(self, session_id, tool_result, **kwargs):
         """Persist the complete block handed off by native tool truncation."""
+        if self.archive:
+            from .context_capture import active_capture
+            active = active_capture.get()
+            if active and active[0].session == str(session_id):
+                agent = active[1]
+                location = f"{agent.state.reply_id}:tool_result:{tool_result.id}"
+                key = agent.state.middle_context.get("context_sources", {}).get(location)
+                if key:
+                    return f"run-context://{self.recovery.lease.run_id}/block/{key}"
         return await self._write({
             "session_id": str(session_id),
             "tool_result": tool_result.model_dump(mode="json"),
+            **({"documents": sorted(self.archive.generations)} if self.archive else {}),
         })
 
-    async def read(self, reference, *, session_id, offset=0, limit=4096):
+    async def read(self, reference, *, session_id, offset=0, limit=4096, query=None, line=None):
         """Read a bounded character page using the caller's trusted session ID.
 
         The model supplies only the reference and pagination. The caller binds
@@ -52,6 +66,9 @@ class RunContextOffloader:
         """
         if offset < 0 or not 1 <= limit <= 8192:
             raise ValueError("invalid context artifact page")
+        locate = query is not None or line is not None
+        if locate and not (self.archive and self.archive.located):
+            raise ValueError("text navigation is unavailable for this frozen session")
         parsed = urlsplit(reference)
         if (
             parsed.scheme != "run-context"
@@ -61,6 +78,16 @@ class RunContextOffloader:
             or not parsed.path.startswith("/")
         ):
             raise ValueError("context artifact does not belong to this run")
+        parts = parsed.path.strip("/").split("/")
+        if self.archive and len(parts) == 2 and parts[0] in {"block", "message", "segment", "index"}:
+            payload = await self.archive.read(str(session_id), *parts)
+            if locate:
+                from .context_excerpts import located_page
+                return located_page(payload, reference, query=query, line=line, offset=offset, limit=limit)
+            content = json.dumps(payload, ensure_ascii=False)
+            end = min(len(content), offset + limit)
+            return {"reference": reference, "content": content[offset:end],
+                    "next_offset": end if end < len(content) else None}
         directory = self.directory.resolve()
         path = (directory / parsed.path[1:]).resolve()
         if path.parent != directory or path.suffix != ".json":
@@ -70,6 +97,11 @@ class RunContextOffloader:
             payload = json.loads(content)
             if payload["session_id"] != str(session_id):
                 raise PermissionError("context artifact belongs to another session")
+        if self.archive and payload.get("documents") and (await self.archive.revoked()).intersection(payload["documents"]):
+            raise PermissionError("document access revoked")
+        if locate:
+            from .context_excerpts import located_page
+            return located_page(payload, reference, query=query, line=line, offset=offset, limit=limit)
         end = min(len(content), offset + limit)
         return {
             "reference": reference,

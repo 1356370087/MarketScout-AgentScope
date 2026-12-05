@@ -2,6 +2,7 @@
 
 import json
 import time
+from contextlib import aclosing
 from contextvars import ContextVar
 
 from agentscope.agent import ContextConfig, InjectionConfig
@@ -67,6 +68,9 @@ class NativeResearchContext(MiddlewareBase):
 
         cfg = Configuration.from_runnable_config(config) if config is not None else None
         self.bounded = cfg is not None and cfg.research_efficiency_mode == "bounded"
+        self.segmented = cfg is not None and cfg.context_compression_strategy == "segmented_v2"
+        self.capture = None
+        self.building_projection = ContextVar("context_projection_building", default=False)
         self.model_call_timeout_seconds = cfg.model_call_timeout_seconds if cfg is not None else 0
         target = min(cfg.research_context_target_tokens, int(model.context_size * 0.8)) if self.bounded else int(model.context_size * 0.8)
         self.config = ContextConfig(
@@ -90,7 +94,47 @@ class NativeResearchContext(MiddlewareBase):
                 "The current time is {current_time}.", f"The reference date for this research run is {snapshot.report_date}.")
         self.injection = InjectionConfig()
 
+    async def on_reply(self, agent, input_kwargs, next_handler):
+        if not self.segmented:
+            async with aclosing(next_handler(**input_kwargs)) as stream:
+                async for event in stream:
+                    yield event
+            return
+        from agentscope.event import ReplyStartEvent, ReplyEndEvent, ToolResultStartEvent
+        from .context_capture import ContextCapture, active_capture, parent_reply
+        try:
+            self.capture, inputs, reply_id = await ContextCapture.bind(agent, self.recovery, input_kwargs.get("inputs"))
+        except Exception as exc:
+            raise ContextControlError(exc) from exc
+        token = parent_reply.set(reply_id)
+        capture_token = active_capture.set((self.capture, agent))
+        try:
+            async with aclosing(next_handler(**{**input_kwargs, "inputs": inputs})) as stream:
+                async for event in stream:
+                    try:
+                        if isinstance(event, ReplyStartEvent):
+                            agent.state.reply_id = reply_id
+                            event = event.model_copy(update={"reply_id": reply_id})
+                        if isinstance(event, ToolResultStartEvent):
+                            await self.capture.sync(agent.state)
+                        await self.capture.tool_event(agent.state, event)
+                        if isinstance(event, ReplyEndEvent):
+                            await self.capture.sync(agent.state)
+                    except Exception as exc:
+                        raise ContextControlError(exc) from exc
+                    yield event
+        finally:
+            active_capture.reset(capture_token)
+            parent_reply.reset(token)
+
     async def on_system_prompt(self, agent, current_prompt):
+        if self.segmented and self.capture and not self.building_projection.get():
+            # Preserve application feedback before the bounded policy removes older revisions.
+            await self.capture.sync(agent.state)
+            archive = self.capture.archive
+            if archive.generations:
+                from .segmented_context import drop_unreadable
+                await drop_unreadable(agent, self.capture, await archive.revoked())
         if self.bounded:
             feedback = [m for m in agent.state.context if m.name == "quality_gate" and m.metadata.get("research_protected")]
             if len(feedback) > 1:
@@ -102,13 +146,48 @@ class NativeResearchContext(MiddlewareBase):
             if not message.metadata.get("research_protected"):
                 continue
             if message.name == "quality_gate":
+                field = "quality_feedback"
                 authority["quality_feedback"] = message.get_text_content()
             elif "assignment" not in authority:
+                field = "assignment"
                 authority["assignment"] = message.get_text_content()
+            else:
+                continue
+            if self.segmented and self.capture:
+                from .context_archive import document_dependencies
+                deps = set(document_dependencies(message.get_text_content(), self.capture.archive.generations))
+                if field == "quality_feedback":
+                    deps.update(agent.state.middle_context.get("context_read_documents", []))
+                agent.state.middle_context.setdefault("context_authority_documents", {})[field] = sorted(deps)
         if self.recovery:
             authority["feedback"] = self.recovery.snapshot.feedback_by_task.get(
                 self.recovery.task_id.get(), []
             )
+            if self.segmented:
+                snapshot = self.recovery.snapshot
+                policy = snapshot.application.get("context_requirements", {})
+                authority["user_constraints"] = [
+                    {"text": p["quote"], "source": p["source"]} for p in policy.get("pins", []) if p["status"] == "active"
+                ]
+                task = self.recovery.task_id.get()
+                authority["task_state"] = {
+                    "stage": snapshot.inflight, "completed_stages": snapshot.completed,
+                    "task_id": task, "decision_ids": sorted(snapshot.decisions),
+                    "coverage": {rid: {"status":row.get("status"),"evidence_ids":row.get("evidence_ids",[])}
+                                 for rid,row in snapshot.coverage_ledger.items()
+                                 if self.role=="supervisor" or task in row.get("task_ids",[])},
+                    "pending_tools": [{"id":c.id,"name":c.name} for c in agent.state.get_unfinished_tool_calls(agent.name)],
+                }
+                for pin in policy.get("pins", []):
+                    if pin["status"] != "superseded":
+                        continue
+                    for field in ("assignment", "quality_feedback"):
+                        if isinstance(authority.get(field), str):
+                            authority[field] = authority[field].replace(pin["quote"], "")
+                    for message in agent.state.context:
+                        if message.metadata.get("research_protected") or message.id == pin["source"]:
+                            for block in message.get_content_blocks("text"):
+                                block.text = block.text.replace(pin["quote"], "")
         if not authority:
             return current_prompt
         if self.bounded:
@@ -162,6 +241,24 @@ class NativeResearchContext(MiddlewareBase):
                 raise
 
         async def compress():
+            if self.segmented:
+                from .segmented_context import ContextWindowExhausted, compress_segmented
+                if self.capture is None:
+                    from .context_capture import ContextCapture
+                    self.capture, _, _ = await ContextCapture.bind(agent, self.recovery, None)
+
+                async def extract(messages, schema, segment_key):
+                    return await self.models.context_summary(self.role, self.model.base, messages, schema,
+                                                            operation_key=segment_key)
+
+                token = self.building_projection.set(True)
+                try:
+                    await compress_segmented(agent, cfg, self.capture, self.model, extract, key)
+                except ContextWindowExhausted as exc:
+                    return {"agent_state": before.model_dump(mode="json"), "context_gap": str(exc)}
+                finally:
+                    self.building_projection.reset(token)
+                return {"agent_state": agent.state.model_dump(mode="json")}
             token = self.model.summary_handler.set(summary)
             try:
                 before_tokens = await self.model.count_tokens(agent.state.context, tools=[])
@@ -190,12 +287,16 @@ class NativeResearchContext(MiddlewareBase):
                     compress, key=key, replay_safe=True,
                 )
                 agent.state = AgentState.model_validate(result["agent_state"])
+                if result.get("context_gap"):
+                    from .segmented_context import ContextWindowExhausted
+                    raise ContextControlError(ContextWindowExhausted(result["context_gap"]))
             else:
                 await compress()
         except BaseException as error:
             agent.state = before
             if isinstance(error, ContextControlError):
-                if self.recovery:
+                from .segmented_context import ContextWindowExhausted
+                if self.recovery and not isinstance(error.error, ContextWindowExhausted):
                     self.recovery.problem = error.error
                 raise
             if isinstance(error, Exception):

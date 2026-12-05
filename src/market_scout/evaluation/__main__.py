@@ -28,6 +28,22 @@ def parser():
         "--case", dest="case_ids", action="append", help="只运行指定任务，可重复指定"
     )
     run.add_argument("--model", help="将研究角色固定为已授权的模型组；不改变 Judge")
+    context = commands.add_parser("context-ab", help="在统一费用上限内比较原生上下文压缩策略")
+    context.add_argument("--dataset", type=Path)
+    context.add_argument("--output", type=Path, required=True)
+    context.add_argument("--phase", choices=["validate","attest","pilot","semantic","long","short","report"], required=True)
+    context.add_argument("--junit", type=Path, action="append", help="功能验收实际生成的 JUnit XML，可重复指定。")
+    context.add_argument("--case", action="append")
+    context.add_argument("--jobs", type=int, choices=[1,2,3,4], default=1,
+                         help="正式试验同时执行的独立任务配对数；每一组内仍按冻结顺序比较两种策略。")
+    context.add_argument("--budget-usd", type=float, default=200)
+    restart = commands.add_parser("context-restart-retest", help="保留首轮结果，在原预算内用独立进程复测整个重启题组")
+    restart.add_argument("--output", type=Path, required=True, help="已冻结的 context-ab 正式实验目录")
+    restart.add_argument("--phase", choices=["run","report"], default="run")
+    probe = commands.add_parser("context-rebuild-probe", help="在原语义预算内测量多个小工具块触发的分段和重建")
+    probe.add_argument("--output", type=Path, required=True)
+    audit = commands.add_parser("context-field-audit", help="对严格字段匹配存在争议的成功报告进行独立盲评")
+    audit.add_argument("--output", type=Path, required=True)
     validate = commands.add_parser(
         "validate", help="免费验证评分器与正负参考产物，不执行 Agent"
     )
@@ -70,6 +86,20 @@ def main(argv=None):
 
         load_dotenv(args.env_file)
     try:
+        if args.command == "context-field-audit":
+            from .disputed_fields import evaluate_disputes
+            return asyncio.run(evaluate_disputes(args.output))
+        if args.command == "context-rebuild-probe":
+            from .rebuild_probe import execute_probe
+            return asyncio.run(execute_probe(args.output))
+        if args.command == "context-restart-retest":
+            from .restart_study import execute_retest
+            result = asyncio.run(execute_retest(args.output,args.phase))
+            print(result["decision"])
+            return {"eligible_for_verified_routes":0,"keep_rolling_v1":1,"insufficient_evidence":2}[result["decision"]]
+        if args.command == "context-ab":
+            from .context_ab import execute_context_ab
+            return asyncio.run(execute_context_ab(args))
         if args.command == "run":
             from .runner import run_dataset
 

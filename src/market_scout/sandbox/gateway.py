@@ -1373,7 +1373,7 @@ class GatewayRuntime:
         lookup = self.internal.signed(ToolOperationGetRequest,
             run_id=request.run_id, task_id=request.task_id, stage=request.stage,
             fence_token=context.fence_token, logical_operation_id=request.logical_operation_id,
-            tool_name=request.tool_name)
+            tool_name=request.tool_name, request_digest=request.receipt_digest())
         record = await self.internal.post("/internal/sandbox/operations/tool-get", lookup)
         outcome = record.get("outcome")
         return GatewayToolOutcomeV1.model_validate(outcome) if outcome else None
@@ -1622,6 +1622,7 @@ class GatewayRuntime:
             logical_operation_id=request.logical_operation_id,
             tool_name=request.tool_name,
             fetch_calls=fetch_reservation,
+            request_digest=request.receipt_digest(),
             idempotent=(
                 tool.effect in {ToolEffect.READ_ONLY, ToolEffect.SENSITIVE_READ}
                 or tool.supports_idempotency
@@ -1653,6 +1654,8 @@ class GatewayRuntime:
         replayed_outcome = self._gateway_tool_replayed_outcome(reservation)
         if replayed_outcome is not None:
             # 已提交回执直接复用：效果恰一次，不再次执行工具。
+            if request.tool_name == "fetch_url":
+                return replayed_outcome.model_copy(update={"metadata":{**replayed_outcome.metadata, "physical_fetches":0, "receipt_replayed":True}})
             return replayed_outcome
         call = {
             "name": request.tool_name,

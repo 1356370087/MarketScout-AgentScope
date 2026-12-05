@@ -166,7 +166,7 @@ class ProductionRunFactory:
                 tools_for=ports.tools_for,
                 model_for=ports.model_for,
                 dispatcher=ports.dispatcher,
-                offloader=RunContextOffloader(self.runs_dir, recovery),
+                offloader=RunContextOffloader(self.runs_dir, recovery, segmented=cfg.context_compression_strategy == "segmented_v2"),
                 local_zones=ports.local_zones,
                 checkpoint_path=self.runs_dir
                 / recovery.lease.run_id

@@ -128,6 +128,11 @@ class TeamWorkers:
         self.team, self.recovery = team, recovery
         self.researcher, self.quality = researcher, quality
         self.artifact_dir = Path(artifact_dir)
+        if (getattr(self.researcher, "offloader", None) is None and getattr(self.researcher, "config_provider", None)
+                and Configuration.from_runnable_config(
+                self.researcher.config_provider()).context_compression_strategy == "segmented_v2"):
+            from .context import RunContextOffloader
+            self.researcher.offloader = RunContextOffloader(self.artifact_dir, recovery, segmented=True)
         self.ttl, self.failpoint = ttl, failpoint
         self._assign_lock = asyncio.Lock()
         self._active = set()
@@ -202,6 +207,8 @@ class TeamWorkers:
 
     async def prepare(self, assignment, contract, feedback=()):
         """Idempotently persist the assignment before scheduling its executor."""
+        from .context_capture import record_dispatch
+        await record_dispatch(self.recovery, assignment.task_id)
         async with self._assign_lock:
             rows = await self.team.service.tasks(self.team.lease.run_id)
             existing = next(
@@ -677,6 +684,10 @@ class _Worker:
             self.session.research_cache = ResearchCache(self.session, parent_cache.directory.parent.parent)
             self.session.research_cache.locks = parent_cache.locks
         researcher = copy.copy(self.host.researcher)
+        if getattr(researcher.offloader, "archive", None) is not None:
+            from .context import RunContextOffloader
+            researcher.offloader = RunContextOffloader(researcher.offloader.directory.parents[2], self.session, segmented=True)
+            self.session.context_archive = researcher.offloader.archive
         original = researcher.models
         researcher.models = ResearchModels(
             original.factory,

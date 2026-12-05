@@ -10,7 +10,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import aclosing, asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from agentscope.message import TextBlock, ToolResultState
@@ -110,15 +110,64 @@ class _DispatchedTool:
 
     remote_execution = True
 
-    def __init__(self, tool: Tool, dispatcher: Dispatcher) -> None:
+    def __init__(
+        self, tool: Tool, dispatcher: Dispatcher, journal=None, arguments=None
+    ) -> None:
         self.tool = tool
         self.dispatcher = dispatcher
+        self.journal = journal
+        self.arguments = arguments
+        self.receipted_fetch = bool(getattr(dispatcher, "receipted_fetch", False))
 
     def __getattr__(self, name):
         return getattr(self.tool, name)
 
     async def call(self, input, context, on_progress=None):
-        return await self.dispatcher(self.tool, input, context)
+        journal = self.journal
+        if not (
+            self.receipted_fetch
+            and self.tool.name == "fetch_url"
+            and self.tool.effect is ToolEffect.READ_ONLY
+            and journal
+            and journal.contract_version >= 32
+        ):
+            return await self.dispatcher(self.tool, input, context)
+        from .recovery_store import digest
+        from .search_providers import source_allowed
+        from market_scout.documents.contracts import selection_from_config
+
+        selection = selection_from_config(context.config)
+        scope = digest(
+            [
+                context.role,
+                selection.model_dump(mode="json"),
+                context.config.get("metadata", {}).get("coverage_contract"),
+            ]
+        )
+        prefix = f"{journal.stage.get()}:{journal.task_id.get()}:tool:"
+        prior = None
+        if journal.lease.fence > 1 and source_allowed(input.url, context.config):
+            prior = await journal.store.previous_fetch_call(
+                journal.lease, prefix, self.arguments, scope
+            )
+        physical = (
+            replace(
+                context,
+                tool_call_id=prior,
+                operation_id=f"{journal.lease.run_id}:{journal.task_id.get()}:{prior}",
+            )
+            if prior
+            else context
+        )
+        result = await self.dispatcher(self.tool, input, physical)
+        return replace(
+            result,
+            metadata={
+                **(result.metadata or {}),
+                "receipt_scope": scope,
+                "source_receipt_call_id": physical.tool_call_id,
+            },
+        )
 
 
 class GovernedTool(ToolBase):
@@ -193,7 +242,7 @@ class GovernedTool(ToolBase):
                         "execution_zone_denied",
                         "No dispatcher for this execution zone.",
                     )
-                tool = _DispatchedTool(tool, self.owner.dispatcher)
+                tool = _DispatchedTool(tool, self.owner.dispatcher, self.owner.journal, kwargs)
             trace = _CallTrace()
             started_at = time.monotonic()
             await publish_task_activity(config, "tool.started", task_id=self.owner.task_id,
@@ -257,8 +306,20 @@ class GovernedTool(ToolBase):
                 if result.error
                 else ToolResultState.SUCCESS
             )
+            from .context_capture import active_capture
+            active = active_capture.get()
+            content = result.message.content
+            if active:
+                capture, agent = active
+                try:
+                    preview = await capture.governed_result(agent, identity.call_id, self.name, result, state)
+                    if preview is not None:
+                        content = preview
+                except Exception as error:
+                    from .native_context import ContextControlError
+                    raise ContextControlError(error) from error
             return ToolChunk(
-                content=[TextBlock(text=result.message.content)],
+                content=[TextBlock(text=content)],
                 state=state,
                 metadata={
                     "tool_call_id": identity.call_id,

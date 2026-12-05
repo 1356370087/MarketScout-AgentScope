@@ -104,6 +104,7 @@ class ToolBudgetReserveRequest(ServiceRequest):
     logical_operation_id: str
     # SQL 权威端点用：按工具元数据决定幂等重放与抓取维度；旧文件账本忽略。
     tool_name: str | None = None
+    request_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
     idempotent: bool | None = None
     fetch_calls: int | None = Field(default=None, ge=0, le=100, exclude_if=lambda value: value is None)
 
@@ -117,6 +118,7 @@ class ToolOperationGetRequest(ServiceRequest):
     stage: str
     logical_operation_id: str
     tool_name: str
+    request_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ToolBudgetSettleRequest(ServiceRequest):

@@ -343,6 +343,13 @@ class GatewayToolRequestV1(BaseModel):
     wave_id: str = ""
     deadline_at: float | None = Field(default=None, exclude_if=lambda value: value is None)
 
+    def receipt_digest(self) -> str:
+        import hashlib
+        import json
+
+        identity = self.model_dump(mode="json", exclude={"deadline_at", "wave_id"})
+        return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
 
 class GatewayToolOutcomeV1(BaseModel):
     """Bounded tool result or normalized governance error."""

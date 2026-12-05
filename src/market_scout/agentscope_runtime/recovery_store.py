@@ -164,6 +164,8 @@ class RecoveryStore:
             Column("consumer", String, primary_key=True),
             Column("sequence", Integer, nullable=False),
         )
+        from .context_archive import archive_tables
+        self.context_blocks, self.context_segments = archive_tables(self.meta)
 
     async def create_tables(self):
         async with self.engine.begin() as conn:
@@ -657,6 +659,16 @@ class RecoveryStore:
             )
             if op:
                 reserve = dict(op["reservation"])
+                if op["kind"] == kind and op["state"] == "committed" and op["input_digest"] != fingerprint:
+                    # Old receipts hashed wall-clock completion order. Accept only
+                    # an exact match to that original digest after arranging siblings
+                    # from its recorded AgentState. Never ignore a changed business input.
+                    from .tool_order import ordered_request
+                    frame=(op["result"] or {}).get("agent_state") if isinstance(op["result"],dict) else None
+                    if frame:
+                        ordered=ordered_request(kind,payload,frame.get("context",[]))
+                        if ordered is not payload:
+                            fingerprint=digest(ordered)
                 if op["input_digest"] != fingerprint or op["kind"] != kind:
                     raise RecoveryConflict("operation key reused with different input")
                 if op["state"] == "committed":
@@ -1240,6 +1252,48 @@ class RecoveryStore:
                 "remaining_seconds": max(0, budget["deadline"] - now) if budget["deadline"] is not None else None,
                 "samples": sorted(samples, key=lambda s: s["finished_at"]),
                 "closing_reason": control.get("research_closing_reason"), "inflight_seconds": inflight}
+
+    async def previous_fetch_call(self, lease, prefix, arguments, scope):
+        """Find a successful same-stage read from a previous executor under the current fence."""
+        async with self.transaction(lease) as (conn, _):
+            rows = await conn.execute(
+                select(self.ops.c.key, self.ops.c.fence, self.ops.c.result)
+                .where(
+                    self.ops.c.run_id == lease.run_id,
+                    self.ops.c.kind == "tool",
+                    self.ops.c.state == "committed",
+                    self.ops.c.fence <= lease.fence,
+                    self.ops.c.key.startswith(prefix, autoescape=True),
+                    self.ops.c.input_digest
+                    == digest({"name": "fetch_url", "arguments": arguments}),
+                )
+                .order_by(self.ops.c.fence, self.ops.c.key)
+            )
+            for key, fence, result in rows:
+                metadata = (result or {}).get("tool_metadata") or {}
+                if (
+                    (fence < lease.fence or metadata.get("receipt_replayed"))
+                    and result
+                    and result.get("has_result")
+                    and not result.get("error")
+                    and metadata.get("receipt_scope") == scope
+                ):
+                    return metadata.get("source_receipt_call_id") or key[len(prefix) :]
+        return None
+
+    async def quarantine_operation(self, lease, key):
+        async with self.transaction(lease) as (conn, _):
+            await conn.execute(
+                update(self.ops)
+                .where(
+                    self.ops.c.run_id == lease.run_id,
+                    self.ops.c.key == key,
+                    self.ops.c.fence == lease.fence,
+                    self.ops.c.state == "started",
+                )
+                .values(state="quarantined")
+            )
+        raise UnknownOperation(key)
 
     async def operation_record(self, lease, key):
         """Read a receipt for reconstruction; all subsequent mutations recheck fence."""
