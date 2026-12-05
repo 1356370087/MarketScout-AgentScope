@@ -147,6 +147,16 @@ class ControllerActiveTask(BaseModel):
     fence_token: int = Field(ge=1)
 
 
+class ControllerActiveTeamLease(BaseModel):
+    """One authoritative live SQL team run/fence (and optional task) lease."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    fence_token: int = Field(ge=1)
+    task_id: str | None = None
+
+
 class ControllerReconcileRequest(BaseModel):
     """Authenticated deployment-scoped orphan reconciliation request."""
 
@@ -154,6 +164,8 @@ class ControllerReconcileRequest(BaseModel):
 
     deployment_id: str
     active_tasks: list[ControllerActiveTask] = Field(default_factory=list)
+    active_team_leases: list[ControllerActiveTeamLease] = Field(default_factory=list)
+    reconcile_native_team: bool = False
     service_timestamp: float
     service_nonce: str = Field(min_length=16, max_length=256)
     service_signature: str
@@ -1144,10 +1156,57 @@ class DockerControllerRuntime:
             if identity not in active_identities:
                 with suppress(Exception):
                     volume.remove(force=True)
+        if getattr(request, "reconcile_native_team", False):
+            active_team_leases = list(getattr(request, "active_team_leases", []) or [])
+            team_run_fences = {
+                (item.run_id, item.fence_token)
+                for item in active_team_leases
+                if item.task_id is None
+            }
+            team_task_fences = {
+                (item.run_id, item.task_id, item.fence_token)
+                for item in active_team_leases
+                if item.task_id is not None
+            }
+            team_filters = {
+                "label": [
+                    f"marketscout.deployment={self.bundle.deployment_id}",
+                    "marketscout.role=native-team",
+                ]
+            }
+            now = time.time()
+            for container in self.client.containers.list(all=True, filters=team_filters):
+                with suppress(Exception):
+                    container.reload()
+                labels = self._container_labels(container)
+                if (
+                    labels.get("marketscout.deployment") != self.bundle.deployment_id
+                    or labels.get("marketscout.role") != "native-team"
+                ):
+                    continue
+                run_id = labels.get("marketscout.run_id", "")
+                task_id = labels.get("marketscout.task_id", "")
+                fence = int(labels.get("marketscout.fence_token", "0") or 0)
+                deadline = float(labels.get("marketscout.deadline_at", "0") or 0)
+                is_live = (
+                    (run_id, fence) in team_run_fences
+                    or (task_id and (run_id, task_id, fence) in team_task_fences)
+                )
+                expired = bool(deadline and now >= deadline)
+                if not is_live or expired:
+                    self._terminate_team_container(container)
+                    stopped.append(container.id)
         return stopped
 
+    def _terminate_team_container(self, container: Any) -> None:
+        """Stop and remove one owned native-team container safely."""
+        with suppress(Exception):
+            container.stop(timeout=5)
+        with suppress(Exception):
+            container.remove(force=True)
+
     def sweep_expired(self) -> list[str]:
-        """Stop expired deployment-owned Workers even when the API is unavailable."""
+        """Stop expired deployment-owned Workers and native-team containers."""
         filters = {
             "label": [
                 f"com.marketscout.sandbox.deployment_id={self.bundle.deployment_id}",
@@ -1186,6 +1245,33 @@ class DockerControllerRuntime:
         deadline = time.monotonic() + WATCHDOG_BATCH_TIMEOUT_SECONDS
         for worker in workers:
             worker.join(max(0.0, deadline - time.monotonic()))
+
+        # Watchdog for native-team containers with explicit deployment + deadline labels.
+        team_filters = {
+            "label": [
+                f"marketscout.deployment={self.bundle.deployment_id}",
+                "marketscout.role=native-team",
+            ]
+        }
+        now = time.time()
+        try:
+            team_containers = self.client.containers.list(all=True, filters=team_filters)
+        except Exception:
+            team_containers = []
+        for container in team_containers:
+            try:
+                labels = self._container_labels(container)
+                if (
+                    labels.get("marketscout.deployment") != self.bundle.deployment_id
+                    or labels.get("marketscout.role") != "native-team"
+                ):
+                    continue
+                team_deadline = float(labels.get("marketscout.deadline_at", "0") or 0)
+                if team_deadline and now >= team_deadline + 60:
+                    self._terminate_team_container(container)
+                    stopped.append(container.id)
+            except Exception:
+                continue
         return stopped
 
 

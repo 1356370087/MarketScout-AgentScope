@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from market_scout.configuration import Configuration
 from market_scout.sandbox.controller import (
     ControllerActiveTask,
+    ControllerActiveTeamLease,
     ControllerCollectResponse,
     ControllerCreateResponse,
     ControllerReconcileRequest,
@@ -163,11 +164,16 @@ class SandboxControllerClient:
     async def reconcile_tasks(
         self,
         active_tasks: list[ControllerActiveTask],
+        *,
+        active_team_leases: list[ControllerActiveTeamLease] | None = None,
+        reconcile_native_team: bool = False,
     ) -> list[str]:
-        """Stop deployment-owned Workers not present in the API ownership set."""
+        """Stop deployment-owned Workers and native-team orphans outside the live SQL set."""
         request = ControllerReconcileRequest(
             deployment_id=self.bundle.deployment_id,
             active_tasks=active_tasks,
+            active_team_leases=list(active_team_leases or []),
+            reconcile_native_team=reconcile_native_team,
             service_timestamp=time.time(),
             service_nonce=secrets.token_urlsafe(24),
             service_signature="pending",

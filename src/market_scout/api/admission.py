@@ -28,7 +28,7 @@ class LimitedStreamingResponse(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await self.admission.connection_limiter.release(self.release_token)
+            await self.admission.release_sse_connection(self.release_token)
 
 
 def _user_identity(user: Principal) -> str:
@@ -126,28 +126,56 @@ class ApiAdmission:
         self,
         user: Principal,
         configurable: Configuration,
-    ) -> int:
-        """Reserve one global SSE slot and return the release token (configured cap)."""
-        limit = configurable.max_concurrent_sse_connections
+    ) -> int | tuple[int, str, int]:
+        """Reserve per-user + global SSE slots atomically and return a release token."""
+        global_limit = int(getattr(configurable, "max_concurrent_sse_connections", 0) or 0)
+        user_limit = int(
+            getattr(configurable, "max_concurrent_sse_connections_per_user", 0) or 0
+        )
+        identity = _user_identity(user)
         try:
-            allowed = await self.connection_limiter.acquire(limit)
+            allowed, reason = await self.connection_limiter.acquire_scoped(
+                global_limit, user_id=identity, user_limit=user_limit
+            )
         except Exception as exc:  # noqa: BLE001 - business limiter is fail-open
             _observe_limiter_error(configurable, "sse_connections", exc)
             return 0
         if not allowed:
-            _observe_rate_limited(configurable, "sse_connections", user)
+            dimension = (
+                "sse_user_connections" if reason == "user" else "sse_connections"
+            )
+            detail = (
+                "sse_user_connection_limit_reached"
+                if reason == "user"
+                else "sse_connection_limit_reached"
+            )
+            _observe_rate_limited(configurable, dimension, user)
             raise HTTPException(
                 status_code=429,
-                detail="sse_connection_limit_reached",
+                detail=detail,
                 headers={"Retry-After": "5"},
             )
-        return limit
+        if user_limit > 0:
+            return (global_limit, identity, user_limit)
+        return global_limit
 
-    async def _limited_sse(self, source: Any, release_token: int):
-        """Release a global SSE slot whenever iteration ends or disconnects."""
+    async def release_sse_connection(
+        self, release_token: int | tuple[int, str, int]
+    ) -> None:
+        """Release a slot reserved by _reserve_sse_connection (or legacy int token)."""
+        if isinstance(release_token, tuple):
+            global_limit, identity, user_limit = release_token
+            await self.connection_limiter.release_scoped(
+                global_limit, user_id=identity, user_limit=user_limit
+            )
+            return
+        await self.connection_limiter.release(release_token)
+
+    async def _limited_sse(self, source: Any, release_token: int | tuple[int, str, int]):
+        """Release SSE slots whenever iteration ends or disconnects."""
         try:
             async for item in source:
                 yield item
         finally:
             with contextlib.suppress(Exception):
-                await self.connection_limiter.release(release_token)
+                await self.release_sse_connection(release_token)

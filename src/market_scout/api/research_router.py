@@ -194,11 +194,30 @@ def build_research_router(service):
         with http_errors():
             return await service.retention.delete(run_id, principal, force=force, dry_run=dry_run)
 
-    async def stream(run_id, principal, cursor):
+    async def stream(
+        run_id,
+        principal,
+        cursor,
+        *,
+        initial_events=None,
+        initial_status: str | None = None,
+    ):
         config = Configuration.from_runnable_config(None)
         loop = asyncio.get_running_loop()
-        last_output = last_auth = loop.time()
-        while not service.closed:
+        last_business_at = last_heartbeat_at = last_auth = loop.time()
+        waiting_timeout = float(
+            getattr(config, "sse_waiting_timeout_seconds", 0.0) or 0.0
+        )
+        shutdown_event = getattr(service, "sse_shutdown", None)
+        first_tick = True
+
+        def _should_stop() -> bool:
+            return bool(
+                service.closed
+                or (shutdown_event is not None and shutdown_event.is_set())
+            )
+
+        while not _should_stop():
             now = loop.time()
             if (
                 principal.session_id
@@ -208,21 +227,44 @@ def build_research_router(service):
                     if await reauthorize_session(db, principal) is None:
                         return
                 last_auth = now
-            # Read current state before events so a newly committed terminal
-            # event is replayed before the stream closes.
-            snapshot = await service.snapshot(run_id, principal.user_id)
-            records = await service.events(run_id, principal.user_id)
+            if first_tick and initial_events is not None and initial_status is not None:
+                records, status = initial_events, initial_status
+                first_tick = False
+            else:
+                first_tick = False
+                # Incremental ledger read: scan only newly appended outbox rows while
+                # reading authoritative run status so a terminal event is never missed.
+                records, _latest, status, _ro = await service.events_since(
+                    run_id, principal.user_id, after=cursor
+                )
             for event in records:
                 if event.sequence <= cursor:
                     continue
                 yield _sse(event)
-                cursor, last_output = event.sequence, loop.time()
-            if snapshot["status"] in {"completed", "failed", "cancelled"}:
+                now_ev = loop.time()
+                cursor = event.sequence
+                last_business_at = now_ev
+                last_heartbeat_at = now_ev
+            if status in {"completed", "failed", "cancelled"}:
                 return
-            if loop.time() - last_output >= config.sse_heartbeat_seconds:
+            if (
+                waiting_timeout > 0
+                and str(status).startswith("awaiting_")
+                and loop.time() - last_business_at >= waiting_timeout
+            ):
+                return
+            if loop.time() - last_heartbeat_at >= config.sse_heartbeat_seconds:
                 yield ": keep-alive\n\n"
-                last_output = loop.time()
-            await asyncio.sleep(config.sse_poll_interval_ms / 1000)
+                last_heartbeat_at = loop.time()
+            poll_seconds = config.sse_poll_interval_ms / 1000
+            if shutdown_event is not None:
+                try:
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=poll_seconds)
+                    return
+                except TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(poll_seconds)
 
     @router.get("/runs/{run_id}/events")
     async def events(
@@ -231,24 +273,36 @@ def build_research_router(service):
         last_event_id: str | None = event_cursor,
         principal=read,
     ):
-        with http_errors():
-            records = await service.events(run_id, principal.user_id)
-            snapshot = await service.snapshot(run_id, principal.user_id)
         try:
             cursor = int(last_event_id) if last_event_id is not None else after
         except ValueError:
             raise HTTPException(400, "invalid_event_cursor") from None
         if cursor < 0:
             raise HTTPException(400, "invalid_event_cursor")
-        if cursor > (records[-1].sequence if records else 0):
-            raise HTTPException(409, "event_cursor_ahead")
+        # Enforce per-user + global SSE admission quotas BEFORE any DB/projection work.
         token = await service.admission._reserve_sse_connection(
             principal, Configuration.from_runnable_config(None)
         )
+        try:
+            with http_errors():
+                records, latest_seq, status, read_only = await service.events_since(
+                    run_id, principal.user_id, after=cursor
+                )
+            if cursor > latest_seq:
+                raise HTTPException(409, "event_cursor_ahead")
+        except BaseException:
+            await service.admission.release_sse_connection(token)
+            raise
         return LimitedStreamingResponse(
-            (_sse(event) for event in records if event.sequence > cursor)
-            if snapshot.get("read_only")
-            else stream(run_id, principal, cursor),
+            (_sse(event) for event in records)
+            if read_only
+            else stream(
+                run_id,
+                principal,
+                cursor,
+                initial_events=records,
+                initial_status=status,
+            ),
             admission=service.admission,
             release_token=token,
             media_type="text/event-stream",
@@ -264,7 +318,7 @@ def build_research_router(service):
             with http_errors():
                 run_id = await service.create(request, principal)
         except BaseException:
-            await service.admission.connection_limiter.release(token)
+            await service.admission.release_sse_connection(token)
             raise
         return LimitedStreamingResponse(
             stream(run_id, principal, 0),

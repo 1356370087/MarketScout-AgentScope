@@ -27,7 +27,7 @@ class NativeTeamHost:
         self.settings = None
 
     @classmethod
-    async def start(cls, runtime):
+    async def start(cls, runtime, *, start_delivery: bool = True):
         settings = runtime.settings
         if settings.is_demo:
             raise ValueError("durable_team_requires_postgresql")
@@ -53,10 +53,25 @@ class NativeTeamHost:
                 owns_pool=True,
             )
             host.settings = settings
+            if start_delivery:
+                await host.ensure_delivery()
             return host
         except BaseException:
             await pool.close()
             raise
+
+    async def ensure_delivery(self):
+        """Ensure the single service-level outbox relay & consumer is running."""
+        if self.settings is None or not getattr(self.settings, "rocketmq_endpoint", ""):
+            return None
+        async with self.delivery_lock:
+            if self.delivery is None:
+                from market_scout.tasks.team_delivery import TeamDelivery
+
+                delivery = TeamDelivery(self.pool, self.settings)
+                await delivery.start()
+                self.delivery = delivery
+        return self.delivery
 
     async def bind(self, recovery, *, max_iters=10):
         lease = recovery.lease
@@ -64,12 +79,7 @@ class NativeTeamHost:
         frozen = getattr(getattr(recovery, "snapshot", None), "application", {}).get("configuration")
         teams = bool(frozen and RunConfig.restore(frozen).get("async_research_mode") == "teams")
         if teams and self.settings is not None:
-            async with self.delivery_lock:
-                if self.delivery is None:
-                    from market_scout.tasks.team_delivery import TeamDelivery
-                    delivery = TeamDelivery(self.pool, self.settings)
-                    await delivery.start()
-                    self.delivery = delivery
+            await self.ensure_delivery()
 
         def identity(kind):
             return uuid5(
@@ -88,8 +98,8 @@ class NativeTeamHost:
         from market_scout.agentscope_runtime.native_security import NativeEventPublisher
         if hasattr(recovery, "store"):
             transport.publisher = NativeEventPublisher(recovery.store, recovery.lease)
-        async with self.pool.acquire() as db, db.transaction():
-            await transport.guard(db)
+        async with self.pool.acquire() as db:
+            await transport.guard_read(db)
         existing = await self.storage.get_agent(lease.user_id, agent_id)
         if existing is None:
             await self.storage.upsert_agent(

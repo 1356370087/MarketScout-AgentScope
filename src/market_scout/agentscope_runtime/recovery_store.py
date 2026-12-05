@@ -943,10 +943,95 @@ class RecoveryStore:
                             self.outbox.c.run_id == run_id,
                             self.outbox.c.sequence > after,
                         )
-                        .order_by(self.outbox.c.sequence)
+                        .order_by(self.outbox.c.sequence, self.outbox.c.event_id)
                     )
                 ).mappings()
             ]
+
+    async def events_after_cursor(self, run_id, user_id, *, min_sequence=0):
+        """Load run snapshot and only outbox rows at/after min_sequence in one borrow."""
+        async with self.engine.connect() as conn:
+            run_row = (
+                (
+                    await conn.execute(
+                        select(self.runs.c.snapshot, self.runs.c.revision).where(
+                            self.runs.c.run_id == run_id,
+                            self.runs.c.user_id == user_id,
+                        )
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if run_row is None:
+                raise KeyError("run not found")
+            state = ResearchSnapshot.model_validate(run_row["snapshot"])
+            outbox_rows = [
+                dict(row)
+                for row in (
+                    await conn.execute(
+                        select(self.outbox)
+                        .where(
+                            self.outbox.c.run_id == run_id,
+                            self.outbox.c.sequence >= min_sequence,
+                        )
+                        .order_by(self.outbox.c.sequence, self.outbox.c.event_id)
+                    )
+                ).mappings()
+            ]
+        return state, int(run_row["revision"]), outbox_rows
+
+    async def list_run_summaries(
+        self,
+        user_id: str,
+        *,
+        limit: int = 50,
+        cursor: tuple[float, str] | None = None,
+        status: str | None = None,
+    ) -> list[dict]:
+        """SQL keyset-paginated run summary query on (created_at DESC, run_id DESC)."""
+        from sqlalchemy import func, or_
+
+        created_expr = func.coalesce(
+            self.runs.c.snapshot["application"]["created_at"].as_float(), 0.0
+        )
+        filters = [self.runs.c.user_id == user_id]
+        if status is not None:
+            raw_status = self.runs.c.snapshot["status"].as_string()
+            pending_stage = self.runs.c.snapshot["pending"]["stage"].as_string()
+            waiting_stage_map = {
+                "awaiting_clarification": "clarify_with_user",
+                "awaiting_plan_approval": "plan_approval",
+                "awaiting_outline_approval": "outline_approval",
+                "awaiting_report_time_extension_approval": "report_time_extension_approval",
+            }
+            if status == "pending":
+                filters.append(raw_status == "ready")
+            elif status in waiting_stage_map:
+                filters.append(raw_status == "waiting")
+                filters.append(pending_stage == waiting_stage_map[status])
+            elif status == "awaiting_budget_approval":
+                filters.append(raw_status == "waiting")
+                filters.append(pending_stage.is_(None))
+            else:
+                filters.append(raw_status == status)
+        if cursor is not None:
+            cursor_ts, cursor_id = cursor
+            filters.append(
+                or_(
+                    created_expr < cursor_ts,
+                    and_(created_expr == cursor_ts, self.runs.c.run_id < cursor_id),
+                )
+            )
+        stmt = (
+            select(self.runs.c.run_id, self.runs.c.revision, self.runs.c.snapshot)
+            .where(*filters)
+            .order_by(created_expr.desc(), self.runs.c.run_id.desc())
+            .limit(max(1, int(limit)) + 1)
+        )
+        async with self.engine.connect() as conn:
+            rows = (await conn.execute(stmt)).mappings().all()
+        return [dict(row) for row in rows]
 
     async def project(self, lease, consumer, apply):
         """Apply projections and advance the cursor in the same database transaction.
@@ -1357,6 +1442,47 @@ class RecoveryStore:
                         .values(sequence=event["sequence"])
                     )
         return len(events)
+
+    async def active_run_leases(self, *, now: float | None = None) -> list[dict]:
+        """Return authoritative live non-terminal SQL run leases for safe reconciliation."""
+        import time as _time
+
+        current = _time.time() if now is None else float(now)
+        async with self.engine.connect() as conn:
+            rows = (
+                (
+                    await conn.execute(
+                        select(
+                            self.runs.c.run_id,
+                            self.runs.c.fence,
+                            self.runs.c.owner,
+                            self.runs.c.expires,
+                            self.runs.c.task_ids,
+                            self.runs.c.snapshot,
+                        ).where(
+                            self.runs.c.owner.is_not(None),
+                            self.runs.c.expires > current,
+                        )
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        leases: list[dict] = []
+        for row in rows:
+            snap = row["snapshot"] or {}
+            status = snap.get("status") if isinstance(snap, dict) else None
+            if status in {"completed", "failed", "cancelled", "purging"}:
+                continue
+            leases.append(
+                {
+                    "run_id": str(row["run_id"]),
+                    "fence_token": int(row["fence"]),
+                    "owner": str(row["owner"]),
+                    "task_ids": [str(tid) for tid in (row["task_ids"] or [])],
+                }
+            )
+        return leases
 
     async def register_task(self, lease, task_id):
         """Record run membership for feedback authorization, not a team scheduler."""

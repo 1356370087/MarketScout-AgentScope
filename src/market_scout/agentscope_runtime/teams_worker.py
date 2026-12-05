@@ -19,6 +19,7 @@ from market_scout.agentscope_runtime.team_worker import (
     WorkerBusy,
 )
 from market_scout.tasks.team_protocol import MemberIdentity
+from market_scout.tasks.team_store import TeamWakeupListener, notify_team_channel
 
 member_task = ContextVar("team_member_task", default="supervisor")
 
@@ -72,22 +73,26 @@ class TeamsWorkers(TeamWorkers):
         await self.recovery.store.register_task(self.team.lease, assignment.task_id)
 
     async def dispatch(self, assignment, contract, feedback=()):
-        while not self.closed:
-            row = next(
-                r
-                for r in await self.team.service.tasks(self.team.lease.run_id)
-                if r["task_id"] == assignment.task_id
-            )
-            if row["status"] == "completed":
-                return await self.artifact(assignment.task_id)
-            if row.get("budget_stop_reason"):
-                raise TaskBudgetStopped(row["budget_stop_reason"])
-            if row["status"] in {"failed", "cancelled", "timed_out"}:
-                raise TaskStopped(row["status"])
-            if row.get("_worker_error"):
-                raise RuntimeError(row["_worker_error"])
-            await self.ensure_members()
-            await asyncio.sleep(0.5)
+        async with TeamWakeupListener(
+            self.team.transport.store.pool, self.team.lease.run_id
+        ) as waiter:
+            while not self.closed:
+                waiter.reset()
+                row = next(
+                    r
+                    for r in await self.team.service.tasks(self.team.lease.run_id)
+                    if r["task_id"] == assignment.task_id
+                )
+                if row["status"] == "completed":
+                    return await self.artifact(assignment.task_id)
+                if row.get("budget_stop_reason"):
+                    raise TaskBudgetStopped(row["budget_stop_reason"])
+                if row["status"] in {"failed", "cancelled", "timed_out"}:
+                    raise TaskStopped(row["status"])
+                if row.get("_worker_error"):
+                    raise RuntimeError(row["_worker_error"])
+                await self.ensure_members()
+                await waiter.wait(5.0)
         raise TaskStopped("team_closed")
 
     async def ensure_members(self):
@@ -118,26 +123,33 @@ class TeamsWorkers(TeamWorkers):
         deadline = budget["deadline"]
         rows = await self.team.service.tasks(self.team.lease.run_id)
         initial = [(row["task_id"], row["version"]) for row in rows]
-        while not self.closed:
-            if deadline is not None and time.time() >= deadline:
-                raise DeadlineExceeded("run deadline exceeded while waiting for team updates")
-            if await self.team.pending("lead"):
-                return
-            if all(row["status"] in {"completed", "failed", "cancelled", "timed_out"} for row in rows):
-                return
-            failed_blockers = {row["task_id"] for row in rows
-                if row["status"] in {"failed", "cancelled", "timed_out"}
-                or (row["status"] == "completed" and row.get("admission_status") == "rejected")}
-            active = any(row["status"] in {"running", "waiting_for_confirmation"} for row in rows)
-            if not active and any(failed_blockers.intersection(row.get("unresolvedBlockedBy", []))
-                                  for row in rows if row["status"] == "pending"):
-                return
-            if any(row.get("phase") == "awaiting_plan_review" for row in rows):
-                return
-            if [(row["task_id"], row["version"]) for row in rows] != initial:
-                return
-            await asyncio.sleep(0.5)
-            rows = await self.team.service.tasks(self.team.lease.run_id)
+        async with TeamWakeupListener(
+            self.team.transport.store.pool, self.team.lease.run_id
+        ) as waiter:
+            while not self.closed:
+                waiter.reset()
+                if deadline is not None and time.time() >= deadline:
+                    raise DeadlineExceeded("run deadline exceeded while waiting for team updates")
+                if await self.team.pending("lead"):
+                    return
+                rows = await self.team.service.tasks(self.team.lease.run_id)
+                if all(row["status"] in {"completed", "failed", "cancelled", "timed_out"} for row in rows):
+                    return
+                failed_blockers = {row["task_id"] for row in rows
+                    if row["status"] in {"failed", "cancelled", "timed_out"}
+                    or (row["status"] == "completed" and row.get("admission_status") == "rejected")}
+                active = any(row["status"] in {"running", "waiting_for_confirmation"} for row in rows)
+                if not active and any(failed_blockers.intersection(row.get("unresolvedBlockedBy", []))
+                                      for row in rows if row["status"] == "pending"):
+                    return
+                if any(row.get("phase") == "awaiting_plan_review" for row in rows):
+                    return
+                if [(row["task_id"], row["version"]) for row in rows] != initial:
+                    return
+                wait_for = 5.0
+                if deadline is not None:
+                    wait_for = max(0.05, min(wait_for, deadline - time.time()))
+                await waiter.wait(wait_for)
         raise TaskStopped("team_closed")
 
     async def aclose(self):
@@ -155,7 +167,20 @@ class TeamsWorkers(TeamWorkers):
 
     async def finish_team(self):
         """Called only after Lead explicitly requests completion."""
+        from market_scout.tasks.team_delivery import (
+            TeamDeliveryDeadLettered,
+            dead_lettered_events,
+        )
+
         await self.consume_leader_inputs()
+        dead = await dead_lettered_events(
+            self.team.transport.store.pool, self.team.lease.run_id
+        )
+        if dead:
+            raise TeamDeliveryDeadLettered(
+                [row["event_id"] for row in dead],
+                {row["event_id"]: str(row["delivery_error"] or "dead_lettered") for row in dead},
+            )
         async with self.team.transport.store.pool.acquire() as db:
             if await db.fetchval(
                 "SELECT 1 FROM research_team_proposals WHERE run_id=$1 AND status='pending' LIMIT 1",
@@ -214,7 +239,11 @@ class MemberLoop:
         self.team = self.host.team
         self.team.transport = copy.copy(host.team.transport)
         self.parent_guard = host.team.transport.guard
+        self.parent_guard_read = getattr(
+            host.team.transport, "guard_read", host.team.transport.guard
+        )
         self.team.transport.guard = self.guard
+        self.team.transport.guard_read = self.guard_read
         self.team.service = type(host.team.service)(self.team.transport)
         self.member_id, self.token = member_id, uuid4().hex
         self.host.member_token = self.token
@@ -222,6 +251,18 @@ class MemberLoop:
             run_id=self.team.lease.run_id, member_id=member_id, name=member_id
         )
         self.active = None
+
+    async def guard_read(self, db):
+        """Lock-free member lease check for read-only polls and inbox checks."""
+        await self.parent_guard_read(db)
+        if not await db.fetchval(
+            """SELECT 1 FROM research_team_members WHERE run_id=$1 AND member_id=$2
+               AND execution_token=$3 AND lease_expires>clock_timestamp() AND status NOT IN ('closed','failed')""",
+            self.team.lease.run_id,
+            self.member_id,
+            self.token,
+        ):
+            raise FenceLost("member executor lease lost")
 
     async def guard(self, db):
         await self.parent_guard(db)
@@ -279,7 +320,8 @@ class MemberLoop:
     async def next_task(self):
         reason = await self.host.budget_reason()
         if reason:
-            await self.host.close_pending_for_budget(reason)
+            # Never impersonate lead to close team-wide pending tasks; stop claiming
+            # new tasks and let the Lead close pending work under lead authority.
             return None
         for attempt in range(5):
             tasks = await self.team.service.tasks(self.team.lease.run_id)
@@ -332,153 +374,158 @@ class MemberLoop:
         await self.acquire()
         heartbeat = asyncio.create_task(self.heartbeat())
         try:
-            while not self.host.closed:
-                if heartbeat.done():
-                    await heartbeat
-                member = next(
-                    m
-                    for m in await self.team.members()
-                    if m["member_id"] == self.member_id
-                )
-                if member["status"] in {"stopping", "closed"}:
-                    if member["status"] == "stopping":
-                        async with self.team.transport.store.pool.acquire() as db:
-                            request_id = await db.fetchval(
-                                "SELECT session->>'shutdown_request' FROM research_team_members WHERE run_id=$1 AND member_id=$2",
-                                self.team.lease.run_id,
-                                self.member_id,
-                            )
-                        if request_id:
-                            pending = await self.team.pending(self.member_id)
-                            if not any(
-                                event.event_id == request_id for event in pending
-                            ):
-                                async with self.team.transport.store.pool.acquire() as db:
-                                    applied = await db.fetchval(
-                                        "SELECT applied FROM research_coordination_receipts WHERE event_id=$1 AND recipient=$2",
-                                        request_id, self.member_id,
-                                    )
-                                if not applied:
-                                    await asyncio.sleep(0.5)
-                                    continue
-                            for event in pending:
-                                if event.event_id != request_id:
-                                    continue
+            async with TeamWakeupListener(
+                self.team.transport.store.pool, self.team.lease.run_id
+            ) as waiter:
+                while not self.host.closed:
+                    waiter.reset()
+                    if heartbeat.done():
+                        await heartbeat
+                    member = next(
+                        m
+                        for m in await self.team.members()
+                        if m["member_id"] == self.member_id
+                    )
+                    if member["status"] in {"stopping", "closed"}:
+                        if member["status"] == "stopping":
+                            async with self.team.transport.store.pool.acquire() as db:
+                                request_id = await db.fetchval(
+                                    "SELECT session->>'shutdown_request' FROM research_team_members WHERE run_id=$1 AND member_id=$2",
+                                    self.team.lease.run_id,
+                                    self.member_id,
+                                )
+                            if request_id:
+                                pending = await self.team.pending(self.member_id)
+                                if not any(
+                                    event.event_id == request_id for event in pending
+                                ):
+                                    async with self.team.transport.store.pool.acquire() as db:
+                                        applied = await db.fetchval(
+                                            "SELECT applied FROM research_coordination_receipts WHERE event_id=$1 AND recipient=$2",
+                                            request_id, self.member_id,
+                                        )
+                                    if not applied:
+                                        await waiter.wait(2.0)
+                                        continue
+                                for event in pending:
+                                    if event.event_id != request_id:
+                                        continue
 
-                                async def checkpoint(db, item):
+                                    async def checkpoint(db, item):
+                                        await db.execute(
+                                            "UPDATE research_team_members SET session=session || $3::jsonb WHERE run_id=$1 AND member_id=$2",
+                                            self.team.lease.run_id,
+                                            self.member_id,
+                                            json.dumps(
+                                                {
+                                                    "exit_reason": "graceful_shutdown",
+                                                    "shutdown_applied": request_id,
+                                                }
+                                            ),
+                                        )
+
+                                    await self.team.apply_input(
+                                        self.member_id, event.event_id, checkpoint
+                                    )
+                                await self.team.send_message(
+                                    self.identity,
+                                    "shutdown-ack:" + request_id,
+                                    "lead",
+                                    {
+                                        "type": "shutdown_response",
+                                        "request_id": request_id,
+                                        "approve": True,
+                                        "reason": "任务已保存，成员退出",
+                                    },
+                                )
+                        break
+                    row = await self.next_task()
+                    if row is None:
+                        # Persist idle discussion without a busy model polling loop.
+                        for event in await self.team.pending(self.member_id):
+                            if (
+                                event.type in {"message", "send_message"}
+                                and not event.is_control
+                            ):
+                                from market_scout.agentscope_runtime.teams_discussion import (
+                                    discuss,
+                                )
+
+                                if not await self.host.budget_reason():
+                                    await discuss(self, event)
+                                    continue
+                            from market_scout.tasks.team_messages import message_text
+
+                            async def apply(db, item):
+                                if item.type in {"message", "send_message"}:
                                     await db.execute(
-                                        "UPDATE research_team_members SET session=session || $3::jsonb WHERE run_id=$1 AND member_id=$2",
+                                        """UPDATE research_team_members SET session=jsonb_set(session,'{discussion}',
+                                           coalesce(session->'discussion','[]'::jsonb) || $3::jsonb)
+                                           WHERE run_id=$1 AND member_id=$2""",
                                         self.team.lease.run_id,
                                         self.member_id,
                                         json.dumps(
-                                            {
-                                                "exit_reason": "graceful_shutdown",
-                                                "shutdown_applied": request_id,
-                                            }
+                                            [f"{item.sender}: {message_text(item)}"]
                                         ),
                                     )
 
-                                await self.team.apply_input(
-                                    self.member_id, event.event_id, checkpoint
-                                )
-                            await self.team.send_message(
-                                self.identity,
-                                "shutdown-ack:" + request_id,
-                                "lead",
-                                {
-                                    "type": "shutdown_response",
-                                    "request_id": request_id,
-                                    "approve": True,
-                                    "reason": "任务已保存，成员退出",
-                                },
+                            await self.team.apply_input(
+                                self.member_id, event.event_id, apply
                             )
-                    break
-                row = await self.next_task()
-                if row is None:
-                    # Persist idle discussion without a busy model polling loop.
-                    for event in await self.team.pending(self.member_id):
-                        if (
-                            event.type in {"message", "send_message"}
-                            and not event.is_control
-                        ):
-                            from market_scout.agentscope_runtime.teams_discussion import (
-                                discuss,
-                            )
-
-                            if not await self.host.budget_reason():
-                                await discuss(self, event)
-                                continue
-                        from market_scout.tasks.team_messages import message_text
-
-                        async def apply(db, item):
-                            if item.type in {"message", "send_message"}:
-                                await db.execute(
-                                    """UPDATE research_team_members SET session=jsonb_set(session,'{discussion}',
-                                       coalesce(session->'discussion','[]'::jsonb) || $3::jsonb)
-                                       WHERE run_id=$1 AND member_id=$2""",
-                                    self.team.lease.run_id,
-                                    self.member_id,
-                                    json.dumps(
-                                        [f"{item.sender}: {message_text(item)}"]
-                                    ),
-                                )
-
-                        await self.team.apply_input(
-                            self.member_id, event.event_id, apply
+                        await waiter.wait(5.0)
+                        continue
+                    task_id = row["task_id"]
+                    token = member_task.set(task_id)
+                    try:
+                        self.active = asyncio.create_task(self.host.execute(task_id))
+                        done, _ = await asyncio.wait(
+                            {heartbeat, self.active}, return_when=asyncio.FIRST_COMPLETED
                         )
-                    await asyncio.sleep(0.5)
-                    continue
-                task_id = row["task_id"]
-                token = member_task.set(task_id)
-                try:
-                    self.active = asyncio.create_task(self.host.execute(task_id))
-                    done, _ = await asyncio.wait(
-                        {heartbeat, self.active}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    if heartbeat in done:
-                        await heartbeat
-                    await self.active
-                except TaskStopped:
-                    pass
-                except WorkerBusy:
-                    # The member lease may expire just before the old task lease.
-                    await asyncio.sleep(0.5)
-                    continue
-                except Exception as exc:
-                    if isinstance(exc, FenceLost):
-                        raise
-                    logging.getLogger(__name__).exception(
-                        "Team task %s failed", task_id
-                    )
+                        if heartbeat in done:
+                            await heartbeat
+                        await self.active
+                    except TaskStopped:
+                        pass
+                    except WorkerBusy:
+                        # The member lease may expire just before the old task lease.
+                        await waiter.wait(1.0)
+                        continue
+                    except Exception as exc:
+                        if isinstance(exc, FenceLost):
+                            raise
+                        logging.getLogger(__name__).exception(
+                            "Team task %s failed", task_id
+                        )
+                        async with (
+                            self.team.transport.store.pool.acquire() as db,
+                            db.transaction(),
+                        ):
+                            await self.guard(db)
+                            await db.execute(
+                                """UPDATE research_team_tasks SET status='failed',phase=NULL,version=version+1,
+                                   snapshot=snapshot || $3::jsonb WHERE run_id=$1 AND task_id=$2 AND status='running'""",
+                                self.team.lease.run_id,
+                                task_id,
+                                json.dumps({"error_message": type(exc).__name__}),
+                            )
+                            await notify_team_channel(db, self.team.lease.run_id, f"failed:{task_id}")
+                    finally:
+                        if self.active and not self.active.done():
+                            self.active.cancel()
+                            await asyncio.gather(self.active, return_exceptions=True)
+                        member_task.reset(token)
                     async with (
                         self.team.transport.store.pool.acquire() as db,
                         db.transaction(),
                     ):
                         await self.guard(db)
                         await db.execute(
-                            """UPDATE research_team_tasks SET status='failed',phase=NULL,version=version+1,
-                               snapshot=snapshot || $3::jsonb WHERE run_id=$1 AND task_id=$2 AND status='running'""",
+                            """UPDATE research_team_members SET current_task_id=NULL,
+                               status=CASE WHEN status='stopping' THEN status ELSE 'idle' END
+                               WHERE run_id=$1 AND member_id=$2""",
                             self.team.lease.run_id,
-                            task_id,
-                            json.dumps({"error_message": type(exc).__name__}),
+                            self.member_id,
                         )
-                finally:
-                    if self.active and not self.active.done():
-                        self.active.cancel()
-                        await asyncio.gather(self.active, return_exceptions=True)
-                    member_task.reset(token)
-                async with (
-                    self.team.transport.store.pool.acquire() as db,
-                    db.transaction(),
-                ):
-                    await self.guard(db)
-                    await db.execute(
-                        """UPDATE research_team_members SET current_task_id=NULL,
-                           status=CASE WHEN status='stopping' THEN status ELSE 'idle' END
-                           WHERE run_id=$1 AND member_id=$2""",
-                        self.team.lease.run_id,
-                        self.member_id,
-                    )
         finally:
             heartbeat.cancel()
             await asyncio.gather(heartbeat, return_exceptions=True)

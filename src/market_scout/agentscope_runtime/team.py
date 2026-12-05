@@ -74,10 +74,60 @@ class FencedTeamTransport:
         self.message_bus = message_bus
         self.reliable = reliable
         self.publisher = None
+        self.budget_verifier = None
         schema = '"' + recovery_schema.replace('"', '""') + '"'
         self.run_table = schema + '."as_recovery_runs"'
 
+    async def guard_read(self, db):
+        """Lock-free fence verification for read-only team queries and polls."""
+        lease = self.lease
+        current = await db.fetchval(
+            f"""SELECT fence FROM {self.run_table}
+                WHERE run_id=$1 AND user_id=$2 AND owner=$3 AND fence=$4
+                  AND engine='agentscope' AND version=1
+                  AND expires>extract(epoch from clock_timestamp())""",
+            lease.run_id,
+            lease.user_id,
+            lease.owner,
+            lease.fence,
+        )
+        if current is None:
+            raise FenceLost("expired or superseded team executor")
+
+    async def verify_budget_stop(self, db, reason: str) -> bool:
+        """Verify server-side budget exhaustion/close facts before accepting member stop."""
+        if not str(reason or "").strip():
+            return False
+        if callable(self.budget_verifier):
+            actual = await self.budget_verifier()
+            if actual:
+                return True
+        raw_snapshot = await db.fetchval(
+            f"SELECT snapshot FROM {self.run_table} WHERE run_id=$1 AND user_id=$2",
+            self.lease.run_id,
+            self.lease.user_id,
+        )
+        if not raw_snapshot:
+            return False
+        try:
+            snap = json.loads(raw_snapshot) if isinstance(raw_snapshot, str) else raw_snapshot
+        except Exception:  # noqa: BLE001
+            return False
+        app_state = snap.get("application") if isinstance(snap, dict) else None
+        if not isinstance(app_state, dict):
+            return False
+        if app_state.get("research_closed") or app_state.get("budget_stop_reason"):
+            return True
+        deadline = app_state.get("deadline")
+        if deadline is not None:
+            import time as _time
+
+            if _time.time() >= float(deadline):
+                return True
+        return False
+
     async def guard(self, db):
+        """Write-transaction fence guard: serialize run writes and sync team fence."""
         lease = self.lease
         # Match journal writes: take the run lock before member/task locks.
         # Shared run guards let a Worker retain a member SHARE lock while a
@@ -105,8 +155,8 @@ class FencedTeamTransport:
     async def transact(self, event, mutate):
         if event.run_id != self.lease.run_id or event.fence_token != self.lease.fence:
             raise FenceLost("team event does not belong to this run lease")
-        async with self.store.pool.acquire() as db, db.transaction():
-            await self.guard(db)
+        async with self.store.pool.acquire() as db:
+            await self.guard_read(db)
         state, result = await self.store.prepare(event)
         if state == "ABORTED":
             raise ValueError("coordination operation aborted")
@@ -243,8 +293,8 @@ class NativeResearchTeam:
         """Repair deterministic native projections without resetting session state."""
         async with self.lock:
             leader_session = await self._leader_session()
-            async with self.transport.store.pool.acquire() as db, db.transaction():
-                await self.transport.guard(db)
+            async with self.transport.store.pool.acquire() as db:
+                await self.transport.guard_read(db)
                 team = await db.fetchrow(
                     "SELECT * FROM research_teams WHERE run_id=$1", self.lease.run_id
                 )
@@ -324,8 +374,8 @@ class NativeResearchTeam:
             await self.storage.set_session_team_id(
                 self.lease.user_id, self.leader_session_id, self.team_id
             )
-            async with self.transport.store.pool.acquire() as db, db.transaction():
-                await self.transport.guard(db)
+            async with self.transport.store.pool.acquire() as db:
+                await self.transport.guard_read(db)
             return members
 
     async def _ensure_session(self, agent_id, session_id, config, task):
@@ -400,8 +450,8 @@ class NativeResearchTeam:
 
     async def pending(self, member_id):
         """Read control-first durable input; no ack-on-read or legacy pool lookup."""
-        async with self.transport.store.pool.acquire() as db, db.transaction():
-            await self.transport.guard(db)
+        async with self.transport.store.pool.acquire() as db:
+            await self.transport.guard_read(db)
             member = await db.fetchval(
                 "SELECT member_id FROM research_team_members WHERE run_id=$1 AND member_id=$2 AND status<>'closed'",
                 self.lease.run_id,
@@ -444,7 +494,7 @@ class NativeResearchTeam:
         from market_scout.tasks.team_messages import SendMessageInput
         value = SendMessageInput(to=to, message=message, summary=summary)
         payload = value.model_dump(mode="json")
-        if len(json.dumps(payload, ensure_ascii=False).encode()) > 60000:
+        if len(json.dumps(payload, ensure_ascii=False).encode()) > 262144:
             raise ValueError("message_too_large_use_artifact_reference")
         return await self.command(command_id, "send_message", payload, member=member)
 

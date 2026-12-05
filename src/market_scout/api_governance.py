@@ -63,15 +63,16 @@ class FixedWindowRateLimiter:
 
 
 class ConnectionLimiter:
-    """Async-safe process-wide concurrent connection counter."""
+    """Async-safe process-wide and per-user concurrent connection counter."""
 
     def __init__(self) -> None:
         """Create a zeroed connection counter."""
         self._active = 0
+        self._by_user: dict[str, int] = {}
         self._lock = asyncio.Lock()
 
     async def acquire(self, limit: int) -> bool:
-        """Reserve a slot, returning false when the configured cap is full."""
+        """Reserve a global slot, returning false when the configured cap is full."""
         if limit <= 0:
             return True
         async with self._lock:
@@ -81,16 +82,49 @@ class ConnectionLimiter:
             return True
 
     async def release(self, limit: int) -> None:
-        """Release a previously reserved slot."""
+        """Release a previously reserved global slot."""
         if limit <= 0:
             return
         async with self._lock:
             self._active = max(0, self._active - 1)
 
+    async def acquire_scoped(
+        self, global_limit: int, *, user_id: str, user_limit: int
+    ) -> tuple[bool, str | None]:
+        """Atomically enforce per-user and global caps; returns (allowed, reason)."""
+        async with self._lock:
+            if user_limit > 0 and self._by_user.get(user_id, 0) >= user_limit:
+                return False, "user"
+            if global_limit > 0 and self._active >= global_limit:
+                return False, "global"
+            if global_limit > 0:
+                self._active += 1
+            if user_limit > 0:
+                self._by_user[user_id] = self._by_user.get(user_id, 0) + 1
+            return True, None
+
+    async def release_scoped(
+        self, global_limit: int, *, user_id: str, user_limit: int
+    ) -> None:
+        """Release slots reserved by acquire_scoped."""
+        async with self._lock:
+            if global_limit > 0:
+                self._active = max(0, self._active - 1)
+            if user_limit > 0:
+                current = self._by_user.get(user_id, 0) - 1
+                if current <= 0:
+                    self._by_user.pop(user_id, None)
+                else:
+                    self._by_user[user_id] = current
+
     @property
     def active(self) -> int:
         """Return the current process-local connection count."""
         return self._active
+
+    def active_for_user(self, user_id: str) -> int:
+        """Return the current process-local connection count for one user."""
+        return self._by_user.get(user_id, 0)
 
 
 __all__ = ["ConnectionLimiter", "FixedWindowRateLimiter"]

@@ -269,6 +269,9 @@ class NativeRunRetention:
                 await asyncio.to_thread(shutil.rmtree, path)
             # Phase 3: finalize SQL deletion under the same run fence.
             await self._finalize_purge(lease, run_id)
+            evict = getattr(self.service, "evict_event_index", None)
+            if callable(evict):
+                evict(run_id)
             return {
                 "run_id": run_id,
                 "status": "deleted",

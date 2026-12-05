@@ -6,7 +6,9 @@ import asyncio
 import copy
 import hashlib
 import json
+import logging
 import os
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -27,6 +29,9 @@ from market_scout.agentscope_runtime.team import native_task
 from market_scout.configuration import Configuration
 from market_scout.tasks.state import TaskSnapshot
 from market_scout.tasks.team_protocol import MemberIdentity
+from market_scout.tasks.team_store import TeamWakeupListener, notify_team_channel
+
+logger = logging.getLogger(__name__)
 from market_scout.tools.base import (
     ToolEffect,
     ToolExecutionZone,
@@ -140,6 +145,8 @@ class TeamWorkers:
         self.closed = False
         self.external = external
         self.launcher = launcher
+        if hasattr(self.team, "transport"):
+            self.team.transport.budget_verifier = self.budget_reason
 
     async def hit(self, point):
         if self.failpoint:
@@ -284,28 +291,29 @@ class TeamWorkers:
             raise RuntimeError("team workers are closed")
         await self.prepare(assignment, contract, feedback)
         if self.external:
-            while not self.closed:
-                async with (
-                    self.team.transport.store.pool.acquire() as db,
-                    db.transaction(),
-                ):
-                    await self.team.transport.guard(db)
-                rows = await self.team.service.tasks(self.team.lease.run_id)
-                row = next(row for row in rows if row["task_id"] == assignment.task_id)
-                if row["status"] == "completed":
-                    return await self.artifact(assignment.task_id)
-                if row.get("budget_stop_reason"):
-                    raise TaskBudgetStopped(row["budget_stop_reason"])
-                if row["status"] in {"cancelled", "failed", "timed_out"}:
-                    raise TaskStopped(row["status"])
-                if row.get("_worker_error"):
-                    raise RuntimeError(row["_worker_error"])
-                if self.launcher is not None:
-                    await self.launcher.ensure_started(
-                        self.team.lease, assignment.task_id,
-                        not_before=(row.get("_native_worker") or {}).get("expires", 0),
-                    )
-                await asyncio.sleep(0.1)
+            async with TeamWakeupListener(
+                self.team.transport.store.pool, self.team.lease.run_id
+            ) as waiter:
+                while not self.closed:
+                    waiter.reset()
+                    async with self.team.transport.store.pool.acquire() as db:
+                        await self.team.transport.guard_read(db)
+                    rows = await self.team.service.tasks(self.team.lease.run_id)
+                    row = next(row for row in rows if row["task_id"] == assignment.task_id)
+                    if row["status"] == "completed":
+                        return await self.artifact(assignment.task_id)
+                    if row.get("budget_stop_reason"):
+                        raise TaskBudgetStopped(row["budget_stop_reason"])
+                    if row["status"] in {"cancelled", "failed", "timed_out"}:
+                        raise TaskStopped(row["status"])
+                    if row.get("_worker_error"):
+                        raise RuntimeError(row["_worker_error"])
+                    if self.launcher is not None:
+                        await self.launcher.ensure_started(
+                            self.team.lease, assignment.task_id,
+                            not_before=(row.get("_native_worker") or {}).get("expires", 0),
+                        )
+                    await waiter.wait(5.0)
             raise RuntimeError("team workers are closed")
         return await self.execute(assignment.task_id)
 
@@ -321,23 +329,27 @@ class TeamWorkers:
         cfg = Configuration.from_runnable_config(self.researcher.config_provider())
         self._service = asyncio.current_task()
         try:
-            while not self.closed:
-                rows = await self.team.service.tasks(self.team.lease.run_id)
-                ready = [
-                    row
-                    for row in rows
-                    if row["owner"]
-                    and row["status"] in {"pending", "running"}
-                    and not row.get("_worker_error")
-                ]
-                if ready:
-                    await asyncio.gather(
-                        *(
-                            attempt(row["task_id"])
-                            for row in ready[: cfg.max_concurrent_research_units]
+            async with TeamWakeupListener(
+                self.team.transport.store.pool, self.team.lease.run_id
+            ) as waiter:
+                while not self.closed:
+                    waiter.reset()
+                    rows = await self.team.service.tasks(self.team.lease.run_id)
+                    ready = [
+                        row
+                        for row in rows
+                        if row["owner"]
+                        and row["status"] in {"pending", "running"}
+                        and not row.get("_worker_error")
+                    ]
+                    if ready:
+                        await asyncio.gather(
+                            *(
+                                attempt(row["task_id"])
+                                for row in ready[: cfg.max_concurrent_research_units]
+                            )
                         )
-                    )
-                await asyncio.sleep(0.1)
+                    await waiter.wait(5.0)
         finally:
             self._service = None
 
@@ -369,8 +381,8 @@ class TeamWorkers:
             raise ValueError("task result is not committed")
         result = ResearchHandoff.model_validate(row["result"])
         result.assessment["handoff"] = row["handoff_assessment"]
-        async with self.team.transport.store.pool.acquire() as db, db.transaction():
-            await self.team.transport.guard(db)
+        async with self.team.transport.store.pool.acquire() as db:
+            await self.team.transport.guard_read(db)
         session_id = self.team.identity("task", task_id)
         native = await self.team.storage.get_session(
             self.team.lease.user_id, "", session_id
@@ -432,7 +444,11 @@ class _Worker:
         self.team.transport = copy.copy(host.team.transport)
         self.token = uuid4().hex
         self.parent_guard = host.team.transport.guard
+        self.parent_guard_read = getattr(
+            host.team.transport, "guard_read", host.team.transport.guard
+        )
         self.team.transport.guard = self.guard
+        self.team.transport.guard_read = self.guard_read
         self.team.service = type(host.team.service)(self.team.transport)
         self.member_id = None
         self.session = None
@@ -495,6 +511,22 @@ class _Worker:
             return {**task_snapshot(row), "execution_mode": row["execution_mode"], "phase": row["phase"],
                     "blockedBy": [item["blocker_id"] for item in blockers]}
 
+    async def guard_read(self, db):
+        """Lock-free worker fence check for read-only polling and inbox reads."""
+        await self.parent_guard_read(db)
+        current = await db.fetchval(
+            """SELECT task_id FROM research_team_tasks WHERE run_id=$1 AND task_id=$2
+               AND owner=$3 AND status IN ('running','completed')
+               AND snapshot->'_native_worker'->>'token'=$4
+               AND (snapshot->'_native_worker'->>'expires')::double precision>extract(epoch from clock_timestamp())""",
+            self.team.lease.run_id,
+            self.task_id,
+            self.member_id,
+            self.token,
+        )
+        if current is None:
+            raise FenceLost("worker execution token expired, cancelled or superseded")
+
     async def guard(self, db):
         await self.parent_guard(db)
         current = await db.fetchval(
@@ -535,8 +567,8 @@ class _Worker:
             raise FenceLost("worker cannot commit a model or tool receipt")
 
     async def consume_inputs(self):
-        async with self.team.transport.store.pool.acquire() as db, db.transaction():
-            await self.guard(db)
+        async with self.team.transport.store.pool.acquire() as db:
+            await self.guard_read(db)
         for event in await self.team.pending(self.member_id):
 
             body = event.payload.get("message")
@@ -623,31 +655,41 @@ class _Worker:
 
     async def watch(self):
         try:
-            while True:
-                await asyncio.sleep(min(self.host.ttl / 3, 0.2))
-                row = next(
-                    row
-                    for row in await self.team.service.tasks(self.team.lease.run_id)
-                    if row["task_id"] == self.task_id
-                )
-                if row["status"] == "completed":
-                    return
-                if row["status"] == "cancelled":
-                    raise TaskStopped("cancelled")
-                await self.consume_inputs()
-                async with (
-                    self.team.transport.store.pool.acquire() as db,
-                    db.transaction(),
-                ):
-                    await self.guard(db)
-                    await db.execute(
-                        """UPDATE research_team_tasks SET snapshot=jsonb_set(snapshot,'{_native_worker,expires}',
-                           to_jsonb(extract(epoch from clock_timestamp())+$3::double precision))
-                           WHERE run_id=$1 AND task_id=$2""",
-                        self.team.lease.run_id,
-                        self.task_id,
-                        self.host.ttl,
+            renew_interval = max(0.1, min(self.host.ttl / 3, 5.0))
+            next_renew = time.monotonic() + renew_interval
+            async with TeamWakeupListener(
+                self.team.transport.store.pool, self.team.lease.run_id
+            ) as waiter:
+                while True:
+                    waiter.reset()
+                    row = next(
+                        row
+                        for row in await self.team.service.tasks(self.team.lease.run_id)
+                        if row["task_id"] == self.task_id
                     )
+                    if row["status"] == "completed":
+                        return
+                    if row["status"] == "cancelled":
+                        raise TaskStopped("cancelled")
+                    await self.consume_inputs()
+                    now = time.monotonic()
+                    if now >= next_renew:
+                        async with (
+                            self.team.transport.store.pool.acquire() as db,
+                            db.transaction(),
+                        ):
+                            await self.guard(db)
+                            await db.execute(
+                                """UPDATE research_team_tasks SET snapshot=jsonb_set(snapshot,'{_native_worker,expires}',
+                                   to_jsonb(extract(epoch from clock_timestamp())+$3::double precision))
+                                   WHERE run_id=$1 AND task_id=$2""",
+                                self.team.lease.run_id,
+                                self.task_id,
+                                self.host.ttl,
+                            )
+                        next_renew = time.monotonic() + renew_interval
+                    sleep_for = max(0.05, next_renew - time.monotonic())
+                    await waiter.wait(sleep_for)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - stop the executor on lost authority
@@ -659,8 +701,18 @@ class _Worker:
         if watcher:
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
-        await self.team.command("budget-stop:" + self.task_id, "task_stop",
-                                {"task_id": self.task_id, "budget_reason": reason})
+        member = MemberIdentity(
+            run_id=self.team.lease.run_id,
+            member_id=self.member_id,
+            name=self.member_id,
+            role="researcher",
+        )
+        await self.team.command(
+            "budget-stop:" + self.task_id,
+            "task_budget_stop",
+            {"task_id": self.task_id, "budget_reason": reason},
+            member=member,
+        )
         raise TaskBudgetStopped(reason)
 
     async def run(self):
@@ -702,6 +754,7 @@ class _Worker:
         snapshot["member_context"] = member_context
         watcher = asyncio.create_task(self.watch())
         self._watcher = watcher
+        active_exc: BaseException | None = None
         try:
             with self.session.scope("team-worker", 0), self.session.task(self.task_id):
                 await self.consume_inputs()
@@ -770,35 +823,56 @@ class _Worker:
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
                 return await self.host.artifact(self.task_id)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
+            active_exc = self.failure or exc
             if self.failure:
                 raise self.failure
             raise
-        except TaskBudgetStopped:
+        except TaskBudgetStopped as exc:
+            active_exc = exc
             raise
         except Exception as exc:
-            async with self.team.transport.store.pool.acquire() as db, db.transaction():
-                await self.parent_guard(db)
-                await db.execute(
-                    """UPDATE research_team_tasks SET snapshot=snapshot || $3::jsonb
-                       WHERE run_id=$1 AND task_id=$2 AND status='running'
-                       AND snapshot->'_native_worker'->>'token'=$4""",
-                    self.team.lease.run_id,
+            active_exc = exc
+            try:
+                async with self.team.transport.store.pool.acquire() as db, db.transaction():
+                    await self.parent_guard(db)
+                    await db.execute(
+                        """UPDATE research_team_tasks SET snapshot=snapshot || $3::jsonb
+                           WHERE run_id=$1 AND task_id=$2 AND status='running'
+                           AND snapshot->'_native_worker'->>'token'=$4""",
+                        self.team.lease.run_id,
+                        self.task_id,
+                        json.dumps({"_worker_error": type(exc).__name__}),
+                        self.token,
+                    )
+                    await notify_team_channel(db, self.team.lease.run_id, f"error:{self.task_id}")
+            except FenceLost:
+                logger.warning(
+                    "Lost fence while recording worker error for task %s; preserving original %s",
                     self.task_id,
-                    json.dumps({"_worker_error": type(exc).__name__}),
-                    self.token,
+                    type(exc).__name__,
                 )
             raise
         finally:
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
             # Do not release the leader's M6 run lease; expire only this attempt.
-            async with self.team.transport.store.pool.acquire() as db, db.transaction():
-                await self.parent_guard(db)
-                await db.execute(
-                    """UPDATE research_team_tasks SET snapshot=jsonb_set(snapshot,'{_native_worker,expires}','0')
-                       WHERE run_id=$1 AND task_id=$2 AND snapshot->'_native_worker'->>'token'=$3""",
-                    self.team.lease.run_id,
+            # Never let a FenceLost during cleanup swallow an active business exception.
+            try:
+                async with self.team.transport.store.pool.acquire() as db, db.transaction():
+                    await self.parent_guard(db)
+                    await db.execute(
+                        """UPDATE research_team_tasks SET snapshot=jsonb_set(snapshot,'{_native_worker,expires}','0')
+                           WHERE run_id=$1 AND task_id=$2 AND snapshot->'_native_worker'->>'token'=$3""",
+                        self.team.lease.run_id,
+                        self.task_id,
+                        self.token,
+                    )
+            except FenceLost:
+                if active_exc is None:
+                    raise
+                logger.warning(
+                    "Lost fence while expiring worker attempt for task %s; preserving original %s",
                     self.task_id,
-                    self.token,
+                    type(active_exc).__name__,
                 )

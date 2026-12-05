@@ -284,6 +284,38 @@ class TeamService:
                         SELECT 1 FROM research_team_tasks t WHERE t.run_id=p.run_id AND t.task_id=p.task_id AND t.status='cancelled')""", identity.run_id)
                 await db.execute("UPDATE research_team_proposals SET status='cancelled' WHERE run_id=$1 AND status='pending'", identity.run_id)
                 return {"cancelled_task_ids": [r["task_id"] for r in rows], "reason": payload["reason"]}
+            if kind == "task_budget_stop":
+                reason = str(
+                    payload.get("budget_reason") or payload.get("reason") or ""
+                ).strip()
+                if not reason:
+                    raise ValueError("budget_stop_reason_required")
+                if identity.role != "lead":
+                    owner = await db.fetchval(
+                        "SELECT owner FROM research_team_tasks WHERE run_id=$1 AND task_id=$2",
+                        identity.run_id,
+                        payload["task_id"],
+                    )
+                    if owner != identity.member_id:
+                        raise PermissionError("task_owner_or_lead_required")
+                    verifier = getattr(self.transport, "verify_budget_stop", None)
+                    if not callable(verifier) or not await verifier(db, reason):
+                        raise PermissionError("budget_stop_not_verified")
+                status = await db.fetchval(
+                    """UPDATE research_team_tasks SET status='cancelled',phase=NULL,version=version+1,
+                       snapshot=snapshot || $3::jsonb
+                       WHERE run_id=$1 AND task_id=$2 AND status IN ('pending','running','waiting_for_confirmation')
+                       RETURNING status""",
+                    identity.run_id,
+                    payload["task_id"],
+                    json.dumps({"status": "cancelled", "budget_stop_reason": reason}),
+                )
+                await db.execute(
+                    "UPDATE research_team_plans SET status='superseded' WHERE run_id=$1 AND task_id=$2 AND status='pending'",
+                    identity.run_id,
+                    payload["task_id"],
+                )
+                return {"task_id": payload["task_id"], "status": status or "already_terminal", "budget_reason": reason}
             if kind == "task_stop":
                 if identity.role != "lead":
                     raise PermissionError("team_lead_required")

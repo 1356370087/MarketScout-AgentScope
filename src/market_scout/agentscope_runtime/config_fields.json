@@ -609,6 +609,11 @@
     "target": "RunConfig.runtime.max_concurrent_sse_connections",
     "handling": "业务保留并接入"
   },
+  "max_concurrent_sse_connections_per_user": {
+    "group": "runtime",
+    "target": "RunConfig.runtime.max_concurrent_sse_connections_per_user",
+    "handling": "业务保留并接入"
+  },
   "max_request_body_bytes": {
     "group": "runtime",
     "target": "RunConfig.runtime.max_request_body_bytes",
@@ -652,6 +657,11 @@
   "sse_poll_interval_ms": {
     "group": "runtime",
     "target": "RunConfig.runtime.sse_poll_interval_ms",
+    "handling": "业务保留并接入"
+  },
+  "sse_waiting_timeout_seconds": {
+    "group": "runtime",
+    "target": "RunConfig.runtime.sse_waiting_timeout_seconds",
     "handling": "业务保留并接入"
   },
   "task_state_backend": {

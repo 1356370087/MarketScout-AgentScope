@@ -109,19 +109,21 @@ def install_team_routes(app, runtime):
                 f"{request.deployment_id}:{lease['run_id']}:{lease['fence']}:{request.task_id}".encode()
             ).hexdigest()[:24]
         )
-        labels = {
+        ownership_labels = {
             "marketscout.role": "native-team",
             "marketscout.deployment": request.deployment_id,
             "marketscout.run_id": lease["run_id"],
+            "marketscout.task_id": request.task_id,
+            "marketscout.fence_token": str(lease["fence"]),
         }
         if config_environment.get("AS_TEAM_PROJECT"):
-            labels["marketscout.project"] = os.environ["AS_TEAM_PROJECT"]
+            ownership_labels["marketscout.project"] = os.environ["AS_TEAM_PROJECT"]
         try:
             container = runtime.client.containers.get(name)
         except NotFound:
             container = None
         if container is not None:
-            if any(container.labels.get(k) != v for k, v in labels.items()):
+            if any(container.labels.get(k) != v for k, v in ownership_labels.items()):
                 raise ValueError("team_container_ownership_mismatch")
             if request.stop:
                 container.remove(force=True)
@@ -153,6 +155,13 @@ def install_team_routes(app, runtime):
             for item in json.loads(config_environment.get("AS_TEAM_CONTROLLER_MOUNTS", "[]"))
         ]
         hardening = _team_container_hardening(runtime)
+        profile = _resolve_team_profile(runtime)
+        run_labels = {
+            **ownership_labels,
+            "marketscout.deadline_at": str(
+                time.time() + float(profile.resources.timeout_seconds)
+            ),
+        }
         runtime.client.containers.run(
             image,
             ["python", "-m", "market_scout.agentscope_runtime.team_executor"],
@@ -162,7 +171,7 @@ def install_team_routes(app, runtime):
             # 退出后的日志也得以保留到下一次健康检查。
             auto_remove=False,
             healthcheck={"test": ["NONE"]},
-            labels=labels,
+            labels=run_labels,
             environment=environment,
             network=config_environment.get("AS_TEAM_WORKER_NETWORK"),
             mounts=mounts,

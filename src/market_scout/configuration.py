@@ -1390,6 +1390,11 @@ class Configuration(BaseModel):
         ge=0,
         description="Process-local concurrent SSE connection cap; zero disables.",
     )
+    max_concurrent_sse_connections_per_user: int = Field(
+        default=10,
+        ge=0,
+        description="Process-local per-user concurrent SSE connection cap; zero disables.",
+    )
     max_request_body_bytes: int = Field(
         default=2 * 1024 * 1024,
         ge=1024,
@@ -1464,6 +1469,12 @@ class Configuration(BaseModel):
         ge=25,
         le=5000,
         description="Polling interval used to tail public events across workers.",
+    )
+    sse_waiting_timeout_seconds: float = Field(
+        default=1800,
+        ge=0,
+        le=86400,
+        description="Close waiting-state SSE streams after this many seconds without a business event; zero disables.",
     )
     task_state_backend: Literal["file", "memory"] = Field(
         default="file",

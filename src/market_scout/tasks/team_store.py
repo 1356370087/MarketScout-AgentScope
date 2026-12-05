@@ -3,13 +3,92 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 import asyncpg
 
 from market_scout.tasks.team_protocol import TeamEvent
+
+logger = logging.getLogger(__name__)
+
+
+def team_channel(run_id: str) -> str:
+    """Return a safe PostgreSQL LISTEN/NOTIFY channel identifier for a run."""
+    return "ms_team_" + hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:24]
+
+
+async def notify_team_channel(db: Any, run_id: str, payload: str = "") -> None:
+    """Emit transactional PostgreSQL NOTIFY (delivered only on COMMIT)."""
+    try:
+        await db.execute("SELECT pg_notify($1, $2)", team_channel(run_id), str(payload)[:200])
+    except Exception:  # noqa: BLE001 - SQL receipts stay authoritative even if NOTIFY is unavailable
+        logger.debug("pg_notify skipped for team channel %s", run_id, exc_info=True)
+
+
+class TeamWakeupListener:
+    """Listen-then-drain PostgreSQL NOTIFY waiter with bounded fallback heartbeat."""
+
+    def __init__(self, pool: Any, run_id: str) -> None:
+        self.pool = pool
+        self.run_id = run_id
+        self.channel = team_channel(run_id)
+        self._event = asyncio.Event()
+        self._conn: Any = None
+        self.listening = False
+
+    def _on_notify(self, *_args: Any) -> None:
+        self._event.set()
+
+    async def __aenter__(self) -> TeamWakeupListener:
+        try:
+            conn = await self.pool.acquire()
+        except Exception:  # noqa: BLE001
+            return self
+        if not hasattr(conn, "add_listener"):
+            await self.pool.release(conn)
+            return self
+        try:
+            await conn.add_listener(self.channel, self._on_notify)
+        except Exception:  # noqa: BLE001
+            await self.pool.release(conn)
+            return self
+        self._conn = conn
+        self.listening = True
+        return self
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        conn = self._conn
+        self._conn = None
+        self.listening = False
+        if conn is not None:
+            try:
+                await conn.remove_listener(self.channel, self._on_notify)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                await self.pool.release(conn)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def reset(self) -> None:
+        """Clear pending wakeup signal BEFORE draining durable SQL state."""
+        self._event.clear()
+
+    async def wait(self, fallback_seconds: float = 5.0) -> bool:
+        """Sleep until NOTIFY arrives or the low-frequency fallback heartbeat expires."""
+        timeout = max(0.05, float(fallback_seconds))
+        if not self.listening:
+            await asyncio.sleep(min(timeout, 0.5))
+            return False
+        try:
+            await asyncio.wait_for(self._event.wait(), timeout=timeout)
+            return True
+        except TimeoutError:
+            return False
 
 
 class TeamStore:
@@ -107,6 +186,7 @@ class TeamStore:
                 )
             if outbox:
                 await db.execute("INSERT INTO research_coordination_outbox(event_id) VALUES($1) ON CONFLICT DO NOTHING", event.event_id)
+            await notify_team_channel(db, event.run_id, event.event_id)
             return result
 
     async def abort(self, event: TeamEvent) -> None:
@@ -143,6 +223,7 @@ class TeamStore:
                    VALUES ($1,$2) ON CONFLICT DO NOTHING""",
                 [(event.event_id, recipient) for recipient in event.recipients],
             )
+            await notify_team_channel(db, event.run_id, event.event_id)
 
     async def pending(self, run_id: str, recipient: str) -> list[TeamEvent]:
         """Read business input still awaiting a durable agent checkpoint."""

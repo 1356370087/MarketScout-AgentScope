@@ -3,7 +3,7 @@
 import json
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from market_scout.agentscope_runtime.run_config import RunConfig
@@ -105,9 +105,14 @@ def build_team_router(service):
                 )
                 events = await db.fetch(
                     """SELECT e.event,e.sequence,
-                       CASE WHEN EXISTS(SELECT 1 FROM research_coordination_receipts r WHERE r.event_id=e.event_id)
-                         THEN CASE WHEN EXISTS(SELECT 1 FROM research_coordination_receipts r WHERE r.event_id=e.event_id AND NOT r.applied)
-                              THEN 'delivered' ELSE 'applied' END
+                       CASE
+                         WHEN EXISTS(SELECT 1 FROM research_coordination_outbox o WHERE o.event_id=e.event_id AND o.delivery_error LIKE 'dead_lettered:%')
+                           THEN 'dead_lettered'
+                         WHEN EXISTS(SELECT 1 FROM research_coordination_receipts r WHERE r.event_id=e.event_id)
+                           THEN CASE WHEN EXISTS(SELECT 1 FROM research_coordination_receipts r WHERE r.event_id=e.event_id AND NOT r.applied)
+                                THEN 'received' ELSE 'applied' END
+                         WHEN EXISTS(SELECT 1 FROM research_coordination_outbox o WHERE o.event_id=e.event_id AND o.published_at IS NOT NULL)
+                           THEN 'published'
                          ELSE 'accepted' END AS delivery_status
                        FROM research_coordination_events e WHERE run_id=$1 AND event->>'type' IN ('message','send_message') ORDER BY sequence DESC LIMIT 50""",
                     run_id,
@@ -116,7 +121,8 @@ def build_team_router(service):
                 proposals = await db.fetch("SELECT event_id,member_id,content,status,task_id FROM research_team_proposals WHERE run_id=$1 ORDER BY create_time,event_id", run_id)
                 metrics = await db.fetchrow("""SELECT
                     (SELECT count(*) FROM research_coordination_transactions WHERE run_id=$1 AND event->>'type'='task_claim' AND result->>'claimed'='false') AS claim_conflicts,
-                    (SELECT count(*) FROM research_coordination_outbox o JOIN research_coordination_events e USING(event_id) WHERE e.run_id=$1 AND o.published_at IS NULL) AS message_backlog,
+                    (SELECT count(*) FROM research_coordination_outbox o JOIN research_coordination_events e USING(event_id) WHERE e.run_id=$1 AND o.published_at IS NULL AND (o.delivery_error IS NULL OR o.delivery_error NOT LIKE 'dead_lettered:%')) AS message_backlog,
+                    (SELECT count(*) FROM research_coordination_outbox o JOIN research_coordination_events e USING(event_id) WHERE e.run_id=$1 AND o.delivery_error LIKE 'dead_lettered:%') AS dead_letter_count,
                     (SELECT coalesce(sum(greatest(execution_epoch-1,0)),0) FROM research_team_members WHERE run_id=$1) AS member_recoveries,
                     (SELECT avg(extract(epoch FROM reviewed_at-create_time)) FROM research_team_plans WHERE run_id=$1 AND reviewed_at IS NOT NULL) AS plan_review_seconds
                     """, run_id)
@@ -153,31 +159,44 @@ def build_team_router(service):
 
     @router.get("/runs/{run_id}/team/messages")
     async def messages(run_id: str, after: int = 0, principal=read):
-        await service.store.load(run_id, principal.user_id)
-        host = getattr(getattr(service.pipeline_factory, "runtime", None), "_team_host", None)
-        if host is None and getattr(service.pipeline_factory, "runtime", None) is not None:
-            host = await service.pipeline_factory.runtime.team_host()
-        if host is None:
-            raise HTTPException(503, "native_team_store_unavailable")
-        async with host.pool.acquire() as db:
-            rows = await db.fetch("""SELECT e.sequence,e.event,
-                CASE WHEN EXISTS(SELECT 1 FROM research_coordination_receipts r WHERE r.event_id=e.event_id)
-                  THEN CASE WHEN EXISTS(SELECT 1 FROM research_coordination_receipts r WHERE r.event_id=e.event_id AND NOT r.applied)
-                       THEN 'delivered' ELSE 'applied' END ELSE 'accepted' END AS delivery_status
-                FROM research_coordination_events e WHERE run_id=$1 AND sequence>$2
-                  AND event->>'type' IN ('message','send_message')
-                ORDER BY sequence LIMIT 100""", run_id, after)
-        return {"items": [{"sequence": row["sequence"], **json.loads(row["event"]), "delivery_status": row["delivery_status"]} for row in rows], "cursor": rows[-1]["sequence"] if rows else after}
+        with http_errors():
+            await service.store.load(run_id, principal.user_id)
+            host = getattr(getattr(service.pipeline_factory, "runtime", None), "_team_host", None)
+            if host is None and getattr(service.pipeline_factory, "runtime", None) is not None:
+                host = await service.pipeline_factory.runtime.team_host()
+            if host is None:
+                raise HTTPException(503, "native_team_store_unavailable")
+            async with host.pool.acquire() as db:
+                rows = await db.fetch("""SELECT e.sequence,e.event,
+                    CASE
+                      WHEN EXISTS(SELECT 1 FROM research_coordination_outbox o WHERE o.event_id=e.event_id AND o.delivery_error LIKE 'dead_lettered:%')
+                        THEN 'dead_lettered'
+                      WHEN EXISTS(SELECT 1 FROM research_coordination_receipts r WHERE r.event_id=e.event_id)
+                        THEN CASE WHEN EXISTS(SELECT 1 FROM research_coordination_receipts r WHERE r.event_id=e.event_id AND NOT r.applied)
+                             THEN 'received' ELSE 'applied' END
+                      WHEN EXISTS(SELECT 1 FROM research_coordination_outbox o WHERE o.event_id=e.event_id AND o.published_at IS NOT NULL)
+                        THEN 'published'
+                      ELSE 'accepted' END AS delivery_status
+                    FROM research_coordination_events e WHERE run_id=$1 AND sequence>$2
+                      AND event->>'type' IN ('message','send_message')
+                    ORDER BY sequence LIMIT 100""", run_id, after)
+            return {"items": [{"sequence": row["sequence"], **json.loads(row["event"]), "delivery_status": row["delivery_status"]} for row in rows], "cursor": rows[-1]["sequence"] if rows else after}
 
     @router.get("/runs/{run_id}/team/tasks/{task_id}")
     async def task_detail(run_id: str, task_id: str, principal=read):
-        data = await team_view(run_id, principal)
-        result = next((row for row in data.get("tasks", []) if row["task_id"] == task_id), None)
-        if result is None:
-            raise HTTPException(404, "task_not_found")
-        return {**result, "plans": [p for p in data["plans"] if p["task_id"] == task_id]}
+        with http_errors():
+            data = await team_view(run_id, principal)
+            result = next((row for row in data.get("tasks", []) if row["task_id"] == task_id), None)
+            if result is None:
+                raise HTTPException(404, "task_not_found")
+            return {**result, "plans": [p for p in data["plans"] if p["task_id"] == task_id]}
 
     from market_scout.agentscope_runtime.teams_tools import TaskUpdateInput
+
+    class HttpTaskUpdateRequest(TaskUpdateInput):
+        command_id: str | None = Field(default=None, min_length=1, max_length=256)
+
+    idempotency = Header(default=None, alias="Idempotency-Key", max_length=256)
 
     @router.post("/runs/{run_id}/team/tasks/{task_id}/plan-revision")
     async def revise_plan(run_id: str, task_id: str, request: PlanRevisionRequest, principal=interact):
@@ -192,7 +211,13 @@ def build_team_router(service):
             })
 
     @router.post("/runs/{run_id}/team/tasks/{task_id}")
-    async def update_task(run_id: str, task_id: str, request: TaskUpdateInput, principal=interact):
+    async def update_task(
+        run_id: str,
+        task_id: str,
+        request: HttpTaskUpdateRequest,
+        principal=interact,
+        idempotency_key: str | None = idempotency,
+    ):
         with http_errors():
             await service.store.load(run_id, principal.user_id)
             if request.task_id != task_id:
@@ -200,6 +225,8 @@ def build_team_router(service):
             team = getattr(service.pipeline_factory, "active", {}).get(run_id, {}).get("team")
             if team is None:
                 raise HTTPException(409, "team_run_not_active")
-            return await team.command("human-task:" + uuid4().hex, "task_update", request.model_dump(exclude_unset=True))
+            payload = request.model_dump(exclude_unset=True, exclude={"command_id"})
+            op_key = request.command_id or idempotency_key or uuid4().hex
+            return await team.command("human-task:" + op_key, "task_update", payload)
 
     return router

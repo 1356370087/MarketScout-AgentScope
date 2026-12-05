@@ -13,12 +13,15 @@ from market_scout.tasks.team_messages import message_text
 from market_scout.tasks.team_service import task_view
 
 
+DEFAULT_MAX_IDLE_DISCUSSION_TURNS = 6
+
+
 class DiscussionReply(BaseModel):
     summary: str = Field(max_length=6000)
     reply: str = Field(default="", max_length=12000)
 
 
-async def discuss(loop, event):
+async def discuss(loop, event, *, max_turns: int = DEFAULT_MAX_IDLE_DISCUSSION_TURNS):
     """Journal the model response and send before atomically acknowledging input."""
     team = loop.team
     async with team.transport.store.pool.acquire() as db:
@@ -29,7 +32,34 @@ async def discuss(loop, event):
                 team.lease.run_id,
                 loop.member_id,
             )
+            or "{}"
         )
+    turns = int(session.get("discussion_turns", 0))
+    if max_turns <= 0 or turns >= max_turns:
+        # Hard conversation cap reached: record message without invoking LLM or replying.
+        incoming = f"{event.sender}: {message_text(event)}"
+
+        async def cap_apply(db, item):
+            await db.execute(
+                """UPDATE research_team_members
+                   SET session=(session-'pending_discussion') || $3::jsonb
+                   WHERE run_id=$1 AND member_id=$2""",
+                team.lease.run_id,
+                loop.member_id,
+                json.dumps(
+                    {
+                        "discussion_cap_reached": True,
+                        "discussion_turns": turns,
+                        "discussion": [
+                            *(session.get("discussion") or [])[-19:],
+                            incoming,
+                        ],
+                    }
+                ),
+            )
+
+        await team.apply_input(loop.member_id, event.event_id, cap_apply)
+        return
     table = '"' + schema.replace('"', '""') + '".research_team_members'
 
     async def guard(conn):
@@ -122,6 +152,7 @@ async def discuss(loop, event):
                     {
                         "discussion_summary": result.summary,
                         "discussion": [result.summary],
+                        "discussion_turns": turns + 1,
                     }
                 ),
             )
