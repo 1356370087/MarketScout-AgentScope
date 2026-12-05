@@ -26,7 +26,8 @@ import json
 import secrets
 import uuid
 from collections import defaultdict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from weakref import WeakKeyDictionary
 from typing import Any, AsyncGenerator
 
 from agentscope.app.message_bus import MessageBus
@@ -95,7 +96,11 @@ class PostgreSQLMessageBus(MessageBus):
         self.broadcast = broadcast
         self.auto_create = auto_create
         # 本实例持有的锁 token（过期/易主后旧 token 无法解锁）
-        self._held: dict[str, str] = {}
+        # 按当前 asyncio Task 隔离本实例持有的锁 token，避免同实例多协程相互覆盖
+        self._held_by_task: WeakKeyDictionary[asyncio.Task[Any], dict[str, str]] = (
+            WeakKeyDictionary()
+        )
+        self._held_fallback: dict[str, str] = {}
         # 进程内广播（publish/subscribe 契约：仅在线订阅者、无历史）
         self._subscribers: dict[str, list[asyncio.Queue]] = defaultdict(list)
 
@@ -254,32 +259,47 @@ class PostgreSQLMessageBus(MessageBus):
     # lock：真实 TTL 租约 + 持有者 token
     # ------------------------------------------------------------------
 
-    async def try_lock(self, key: str, *, ttl_secs: int = 600) -> bool:
+    def _task_tokens(self) -> dict[str, str]:
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        if task is None:
+            return self._held_fallback
+        bucket = self._held_by_task.get(task)
+        if bucket is None:
+            bucket = {}
+            self._held_by_task[task] = bucket
+        return bucket
+
+    async def _try_lock_token(self, key: str, *, ttl_secs: int = 600) -> str | None:
         token = uuid.uuid4().hex
         engine = await self._ensure_engine()
-        async with engine.begin() as conn:
-            row = (await conn.execute(
-                text(
-                    f"INSERT INTO {self._prefix}locks (key, holder, expires_at) "
-                    "VALUES (:k, :token, now() + make_interval(secs => :ttl)) "
-                    "ON CONFLICT (key) DO UPDATE "
-                    "SET holder = :token, expires_at = now() + make_interval(secs => :ttl) "
-                    f"WHERE {self._prefix}locks.expires_at <= now() "
-                    "RETURNING key"
-                ),
-                {"k": key, "token": token, "ttl": ttl_secs},
-            )).first()
-            if row is not None:
-                self._held[key] = token
-                return True
-            return False
+        try:
+            async with engine.begin() as conn:
+                row = (await conn.execute(
+                    text(
+                        f"INSERT INTO {self._prefix}locks (key, holder, expires_at) "
+                        "VALUES (:k, :token, now() + make_interval(secs => :ttl)) "
+                        "ON CONFLICT (key) DO UPDATE "
+                        "SET holder = :token, expires_at = now() + make_interval(secs => :ttl) "
+                        f"WHERE {self._prefix}locks.expires_at <= now() "
+                        "RETURNING key"
+                    ),
+                    {"k": key, "token": token, "ttl": ttl_secs},
+                )).first()
+                return token if row is not None else None
+        except asyncio.CancelledError:
+            # 取消可能发生在 DB 已提交之后：仅清理本次 token，避免残留孤儿锁。
+            with suppress(BaseException):
+                await asyncio.shield(
+                    asyncio.wait_for(self._unlock_token(key, token), timeout=2.0)
+                )
+            raise
 
-    async def unlock(self, key: str) -> None:
-        token = self._held.pop(key, None)
+    async def _unlock_token(self, key: str, token: str | None) -> None:
         engine = await self._ensure_engine()
         async with engine.begin() as conn:
-            # 未记录 token 时按当前持有者删除（best-effort，与契约一致）；
-            # 过期锁顺带清理。
             if token is None:
                 await conn.execute(
                     text(
@@ -297,6 +317,38 @@ class PostgreSQLMessageBus(MessageBus):
                     {"k": key, "token": token},
                 )
 
+    async def _renew_token(self, key: str, token: str, ttl_secs: int) -> bool:
+        engine = await self._ensure_engine()
+        async with engine.begin() as conn:
+            row = (await conn.execute(
+                text(
+                    f"UPDATE {self._prefix}locks "
+                    "SET expires_at = now() + make_interval(secs => :ttl) "
+                    "WHERE key = :k AND holder = :token AND expires_at > now() "
+                    "RETURNING key"
+                ),
+                {"k": key, "token": token, "ttl": ttl_secs},
+            )).first()
+            return row is not None
+
+    async def _renew_loop(self, key: str, token: str, ttl_secs: int) -> None:
+        interval = max(0.2, min(float(ttl_secs) / 3.0, 30.0))
+        while True:
+            await asyncio.sleep(interval)
+            if not await self._renew_token(key, token, ttl_secs):
+                return
+
+    async def try_lock(self, key: str, *, ttl_secs: int = 600) -> bool:
+        token = await self._try_lock_token(key, ttl_secs=ttl_secs)
+        if token is not None:
+            self._task_tokens()[key] = token
+            return True
+        return False
+
+    async def unlock(self, key: str) -> None:
+        token = self._task_tokens().pop(key, None)
+        await self._unlock_token(key, token)
+
     async def is_locked(self, key: str) -> bool:
         engine = await self._ensure_engine()
         async with engine.begin() as conn:
@@ -311,12 +363,22 @@ class PostgreSQLMessageBus(MessageBus):
 
     @asynccontextmanager
     async def acquire_lock(self, key: str, *, ttl_secs: int = 600) -> AsyncGenerator[None, None]:
-        while not await self.try_lock(key, ttl_secs=ttl_secs):
+        while True:
+            token = await self._try_lock_token(key, ttl_secs=ttl_secs)
+            if token is not None:
+                break
             await asyncio.sleep(0.05)
+        renew_task = asyncio.create_task(self._renew_loop(key, token, ttl_secs))
         try:
             yield
         finally:
-            await self.unlock(key)
+            renew_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await renew_task
+            with suppress(Exception):
+                await asyncio.shield(
+                    asyncio.wait_for(self._unlock_token(key, token), timeout=5.0)
+                )
 
     # ------------------------------------------------------------------
     # registry：条件更新（CAS）

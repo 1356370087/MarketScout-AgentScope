@@ -109,6 +109,10 @@ class NativeRuns:
         except KeyError:
             self.history(run_id, owner)
             raise RecoveryConflict("legacy_checkpoint_read_only") from None
+        from market_scout.api.retention import is_purging_snapshot
+
+        if is_purging_snapshot(state):
+            raise RecoveryConflict("run_purging_in_progress")
         RunConfig.restore(state.application["configuration"], overrides=overrides)
         if state.application.get("identity", {}).get("kind") == "intelligence" and not automation:
             raise RecoveryConflict("automation_resume_via_work_item")
@@ -175,6 +179,10 @@ class NativeRuns:
         except KeyError:
             previous = None
         if previous is not None:
+            from market_scout.api.retention import is_purging_snapshot
+
+            if is_purging_snapshot(previous):
+                raise RecoveryConflict("run_purging_in_progress")
             if previous.application.get("request_digest") != request_digest:
                 raise RecoveryConflict("idempotency_key_payload_mismatch")
             if previous.status in {"ready", "running"}:
@@ -277,7 +285,11 @@ class NativeRuns:
         return run_id
 
     async def start(self, run_id, owner, *, automatic=False, resume_failed=False, principal=None):
+        from market_scout.api.retention import is_purging_snapshot
+
         state, _ = await self.store.load(run_id, owner)
+        if is_purging_snapshot(state):
+            raise RecoveryConflict("run_purging_in_progress")
         if state.application.get("identity", {}).get("kind") == "intelligence":
             async with self.automation_start_lock:
                 from market_scout.intelligence.settings import settings

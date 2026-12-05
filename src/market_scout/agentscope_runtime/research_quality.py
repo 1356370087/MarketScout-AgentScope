@@ -32,7 +32,14 @@ def quality_enforced(config):
     return config.get("metadata", {}).get("run_config_schema_version", 22) >= 23
 
 
-async def assess_handoff(quality, outcome, contract, config):
+async def assess_handoff(
+    quality,
+    outcome,
+    contract,
+    config,
+    *,
+    sibling_requirement_ids=None,
+):
     """One admission policy for direct, adaptive and durable team delivery.
 
     Keep raw evidence on the handoff. Consumers use its admission result to
@@ -54,7 +61,20 @@ async def assess_handoff(quality, outcome, contract, config):
     if outcome.termination in {"report_budget_reserved", "report_time_reserved", "task_time_reserved"}:
         return {"accepted": False, "admission_status": "rejected", "evaluation_status": "unavailable",
                 "reason": outcome.termination, "missing_information": list(outcome.requirement_ids)}
-    result = await quality.handoff(outcome, contract)
+    if sibling_requirement_ids is not None:
+        import inspect
+
+        params = inspect.signature(quality.handoff).parameters
+        if "sibling_requirement_ids" in params or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+        ):
+            result = await quality.handoff(
+                outcome, contract, sibling_requirement_ids=sibling_requirement_ids
+            )
+        else:
+            result = await quality.handoff(outcome, contract)
+    else:
+        result = await quality.handoff(outcome, contract)
     value = result.model_dump(mode="json") if hasattr(result, "model_dump") else dict(result)
     value["evaluation_status"] = "error" if value.get("evaluator_error") else "evaluated"
     value["admission_status"] = value.get("admission_status") or ("accepted" if value.get("accepted") else "rejected")
@@ -179,6 +199,51 @@ class NativeResearchQuality:
             messages.append(UserMsg("protocol_feedback", "Correct these protocol errors and return a replacement JSON object:\n" + json.dumps(current)))
         raise QualityProtocolError(list(dict.fromkeys(errors)))
 
+    async def _publish_quality_event(
+        self,
+        evaluation_type: str,
+        *,
+        task_id: str,
+        result: object,
+        accepted: bool,
+        dedupe_material: object,
+    ) -> None:
+        recovery = getattr(self.models, "recovery", None)
+        store = getattr(recovery, "store", None)
+        lease = getattr(recovery, "lease", None)
+        if store is None or lease is None:
+            return
+        from market_scout.agentscope_runtime.native_security import NativeEventPublisher
+        from market_scout.agentscope_runtime.recovery_store import digest
+
+        data = result.model_dump(mode="json") if hasattr(result, "model_dump") else dict(result)
+        evaluator_error = data.get("evaluator_error")
+        event_type = "quality.completed" if not evaluator_error else "quality.failed"
+        checks = data.get("deterministic_checks") or {}
+        scores = {
+            key: data[key]
+            for key in ("relevance", "source_quality", "evidence_coverage", "corroboration", "groundedness")
+            if isinstance(data.get(key), (int, float))
+        }
+        payload = {
+            "evaluation_type": evaluation_type,
+            "task_id": task_id,
+            "decision": data.get("decision"),
+            "accepted": bool(accepted),
+            "admission_status": data.get("admission_status"),
+            "scores": scores,
+            "gap_count": len(data.get("gaps") or data.get("missing_information") or []),
+            "source_count": checks.get("source_count") if isinstance(checks, dict) else None,
+            **({"error_code": str(evaluator_error)[:120]} if evaluator_error else {}),
+        }
+        dedupe_key = f"quality:{evaluation_type}:{task_id}:{digest(dedupe_material)}"
+        await NativeEventPublisher(store, lease).publish(
+            event_type,
+            stage="researching",
+            payload=payload,
+            dedupe_key=dedupe_key,
+        )
+
     async def batch(self, assignment, contract, rows, evidence):
         config = self.config_provider()
         from market_scout.agentscope_runtime.efficiency import enabled
@@ -254,9 +319,31 @@ class NativeResearchQuality:
                 policy,
             )
         )
+        await self._publish_quality_event(
+            "tool_result",
+            task_id=str(getattr(assignment, "task_id", "") or ""),
+            result=result,
+            accepted=accepted,
+            dedupe_material={
+                "topic": assignment.research_topic,
+                "evidence_ids": sorted(
+                    str(row.get("evidence_id") or "")
+                    for row in evidence
+                    if isinstance(row, dict)
+                ),
+                "row_count": len(rows),
+                "decision": result.decision,
+                "error": result.evaluator_error,
+            },
+        )
         return {**result.model_dump(mode="json"), "accepted": accepted}
 
-    async def handoff(self, outcome, contract):
+    async def handoff(self, outcome, contract, *, sibling_requirement_ids=None):
+        sibling_kw = (
+            {"sibling_requirement_ids": tuple(sorted({str(rid) for rid in sibling_requirement_ids}))}
+            if sibling_requirement_ids is not None
+            else {}
+        )
         result = await evaluate_subagent_handoff(
             outcome.research_topic,
             outcome.model_dump(mode="json"),
@@ -264,11 +351,32 @@ class NativeResearchQuality:
             coverage_contract=contract,
             requirement_ids=outcome.requirement_ids,
             evaluator=self.evaluate,
+            **sibling_kw,
         )
         config = self.config_provider()
         if (outcome.task_id == "main-research"
                 and config.get("metadata", {}).get("run_config_schema_version", 0) >= 25):
-            return await self._repair_main_handoff(outcome, contract, result, config)
+            final = await self._repair_main_handoff(
+                outcome, contract, result, config, sibling_requirement_ids=sibling_requirement_ids
+            )
+            await self._publish_quality_event(
+                "handoff",
+                task_id=str(outcome.task_id),
+                result=final,
+                accepted=bool(final.accepted),
+                dedupe_material={
+                    "task_id": outcome.task_id,
+                    "admission_status": final.admission_status,
+                    "accepted": final.accepted,
+                    "evidence_ids": sorted(
+                        str(row.get("evidence_id") or "")
+                        for row in outcome.evidence_registry
+                        if isinstance(row, dict)
+                    ),
+                    "error": final.evaluator_error,
+                },
+            )
+            return final
         supported = {row.requirement_id for row in result.requirement_coverage if row.status == "supported"}
         # If every owned fact is already supported, a misleading compression
         # should be repaired from the same evidence, not sent back to Web search.
@@ -286,12 +394,38 @@ class NativeResearchQuality:
             options = {"reference_only": True} if config.get("metadata", {}).get("run_config_schema_version", 18) >= 20 else {}
             outcome.compressed_research = await _evidence_handoff_notes(self.models, assignment, outcome.evidence_registry,
                                                                        Configuration.from_runnable_config(config), **options)
-            result = await evaluate_subagent_handoff(outcome.research_topic, outcome.model_dump(mode="json"), config,
-                coverage_contract=contract, requirement_ids=outcome.requirement_ids, evaluator=self.evaluate)
+            result = await evaluate_subagent_handoff(
+                outcome.research_topic,
+                outcome.model_dump(mode="json"),
+                config,
+                coverage_contract=contract,
+                requirement_ids=outcome.requirement_ids,
+                evaluator=self.evaluate,
+                **sibling_kw,
+            )
             outcome.assessment["summary_repair"]["accepted"] = result.accepted
+        await self._publish_quality_event(
+            "handoff",
+            task_id=str(outcome.task_id),
+            result=result,
+            accepted=bool(result.accepted),
+            dedupe_material={
+                "task_id": outcome.task_id,
+                "admission_status": result.admission_status,
+                "accepted": result.accepted,
+                "evidence_ids": sorted(
+                    str(row.get("evidence_id") or "")
+                    for row in outcome.evidence_registry
+                    if isinstance(row, dict)
+                ),
+                "error": result.evaluator_error,
+            },
+        )
         return result
 
-    async def _repair_main_handoff(self, outcome, contract, initial, config):
+    async def _repair_main_handoff(
+        self, outcome, contract, initial, config, *, sibling_requirement_ids=None
+    ):
         """Rebuild one rejected summary from its own checked excerpts, then re-admit."""
         from .efficiency import research_budget_reason
 
@@ -336,8 +470,20 @@ class NativeResearchQuality:
             await cache.progress({"handoff_repairs": {identity: {"receipt": receipt}}})
         outcome.assessment["summary_repair"] = receipt
         outcome.compressed_research = replacement
-        final = await evaluate_subagent_handoff(outcome.research_topic, outcome.model_dump(mode="json"), config,
-            coverage_contract=contract, requirement_ids=outcome.requirement_ids, evaluator=self.evaluate)
+        sibling_kw = (
+            {"sibling_requirement_ids": tuple(sorted({str(rid) for rid in sibling_requirement_ids}))}
+            if sibling_requirement_ids is not None
+            else {}
+        )
+        final = await evaluate_subagent_handoff(
+            outcome.research_topic,
+            outcome.model_dump(mode="json"),
+            config,
+            coverage_contract=contract,
+            requirement_ids=outcome.requirement_ids,
+            evaluator=self.evaluate,
+            **sibling_kw,
+        )
         receipt["accepted"] = final.accepted
         if cache:
             await cache.progress({"handoff_repairs": {identity: {"receipt": receipt, "final_assessment": final.model_dump(mode="json")}}})

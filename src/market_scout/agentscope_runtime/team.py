@@ -499,7 +499,24 @@ class NativeResearchTeam:
         from market_scout.agentscope_runtime.research_quality import assess_handoff
 
         config = quality.config_provider() if hasattr(quality, "config_provider") else {}
-        assessment = await assess_handoff(quality, outcome, contract, config)
+        sibling_requirement_ids = {
+            str(rid)
+            for row in tasks
+            if row["task_id"] != outcome.task_id
+            and row.get("status") not in {"cancelled", "failed", "timed_out"}
+            and not (
+                row.get("status") == "completed"
+                and row.get("admission_status") == "rejected"
+            )
+            for rid in (row.get("requirement_ids") or [])
+        }
+        assessment = await assess_handoff(
+            quality,
+            outcome,
+            contract,
+            config,
+            sibling_requirement_ids=sibling_requirement_ids,
+        )
         result = outcome.model_dump(mode="json")
         result["assessment"]["handoff"] = assessment
         # 正常返回的有限收尾也交付已有证据；异常/取消/失租由 Worker 和提交守卫处理。

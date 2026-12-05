@@ -182,6 +182,14 @@ _PAYLOAD_KEYS: dict[str, set[str]] = {
         "failure_count", "slow_count", "sample_count", "slow_ratio",
         "cooldown_seconds", "forced_probe",
     },
+    "quality.completed": {
+        "evaluation_type", "task_id", "decision", "accepted",
+        "admission_status", "scores", "gap_count", "source_count",
+    },
+    "quality.failed": {
+        "evaluation_type", "task_id", "decision", "accepted",
+        "admission_status", "scores", "gap_count", "source_count", "error_code",
+    },
     "system.warning": {"warning_code", "message"},
 }
 

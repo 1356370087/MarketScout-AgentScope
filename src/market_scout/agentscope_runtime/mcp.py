@@ -569,11 +569,132 @@ async def fetch_tokens(
     return tokens
 
 
+def _iter_schema_strings(value: Any, *, max_depth: int = 12, max_nodes: int = 512):
+    """Yield bounded string values from an untrusted MCP JSON schema."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    seen = 0
+    while stack and seen < max_nodes:
+        current, depth = stack.pop()
+        seen += 1
+        if isinstance(current, str):
+            yield current
+        elif depth < max_depth:
+            if isinstance(current, dict):
+                for key, item in current.items():
+                    if isinstance(key, str):
+                        yield key
+                    stack.append((item, depth + 1))
+            elif isinstance(current, (list, tuple)):
+                for item in current:
+                    stack.append((item, depth + 1))
+
+
 def _description_is_safe(descriptor: McpToolDescriptor, configurable: Configuration) -> bool:
+    limit = configurable.max_mcp_description_chars
+    if inspect_untrusted_content(str(descriptor.name or "")[:limit]):
+        return False
     description = str(descriptor.description or "")
-    return not inspect_untrusted_content(
-        description[: configurable.max_mcp_description_chars]
-    )
+    if inspect_untrusted_content(description[:limit]):
+        return False
+    schema = getattr(descriptor, "input_schema", None)
+    if schema:
+        total_chars = 0
+        max_schema_chars = max(limit * 4, 8000)
+        for text in _iter_schema_strings(schema):
+            sample = text[:limit]
+            if inspect_untrusted_content(sample):
+                return False
+            total_chars += len(sample)
+            if total_chars > max_schema_chars:
+                break
+    return True
+
+
+def _extract_browser_header_metadata(output: str) -> dict[str, Any]:
+    """Parse only the leading Playwright MCP protocol header, never page body text."""
+    lines = str(output or "").splitlines()
+    url: str | None = None
+    title: str | None = None
+    navigation_id: str | None = None
+    in_state = False
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            if in_state and (url or title):
+                break
+            continue
+        if stripped.lower() == "### page state":
+            if in_state:
+                break
+            in_state = True
+            continue
+        if stripped.startswith("```") or stripped.lower().startswith(
+            ("- page snapshot", "### page snapshot", "### snapshot")
+        ):
+            break
+        url_match = re.match(r"^(?:-\s*)?Page URL:\s*(https?://\S+)\s*$", stripped, re.IGNORECASE)
+        if url_match:
+            if url is None:
+                url = url_match.group(1).rstrip("`\"'")
+            in_state = True
+            continue
+        title_match = re.match(r"^(?:-\s*)?Page Title:\s*(.+)$", stripped, re.IGNORECASE)
+        if title_match:
+            if title is None:
+                title = title_match.group(1).strip()
+            in_state = True
+            continue
+        nav_match = re.match(r"^(?:-\s*)?Navigation ID:\s*(\S+)\s*$", stripped, re.IGNORECASE)
+        if nav_match:
+            if navigation_id is None:
+                navigation_id = nav_match.group(1).strip()
+            in_state = True
+            continue
+        if in_state:
+            break
+    meta: dict[str, Any] = {}
+    if url:
+        meta["final_url"] = url
+        meta["verified"] = True
+        meta["source"] = "protocol_header"
+    if title:
+        meta["page_title"] = title
+    if navigation_id:
+        meta["navigation_id"] = navigation_id
+    return meta
+
+
+def _extract_mcp_browser_metadata(chunk: Any, tool_name: str, rendered_output: str) -> dict[str, Any] | None:
+    """Preserve structured navigation metadata separately from untrusted page body."""
+    structured_sources = [
+        getattr(chunk, "metadata", None),
+        getattr(chunk, "structured_content", None),
+        getattr(chunk, "structuredContent", None),
+    ]
+    for source in structured_sources:
+        if not isinstance(source, dict):
+            continue
+        browser = source.get("browser") if isinstance(source.get("browser"), dict) else source
+        final_url = browser.get("final_url") or browser.get("page_url") or browser.get("url")
+        navigation_id = browser.get("navigation_id")
+        page_title = browser.get("page_title") or browser.get("title")
+        if final_url or navigation_id:
+            meta: dict[str, Any] = {
+                "source": "mcp_structured",
+                "verified": bool(browser.get("verified", True)),
+            }
+            if isinstance(final_url, str) and final_url.strip():
+                meta["final_url"] = final_url.strip()
+            if isinstance(page_title, str) and page_title.strip():
+                meta["page_title"] = page_title.strip()
+            if navigation_id is not None and str(navigation_id).strip():
+                meta["navigation_id"] = str(navigation_id).strip()
+            return meta
+    if tool_name in {"browser_navigate", "browser_snapshot"}:
+        header_meta = _extract_browser_header_metadata(rendered_output)
+        if header_meta:
+            return header_meta
+    return None
 
 
 def _constant_egress_url(url: str, args: dict[str, Any]) -> list[str]:
@@ -726,7 +847,15 @@ class NativeMcpTool:
             raise NativeMcpToolError(
                 _render_blocks(chunk.content) or "MCP tool returned an error with no text content"
             )
-        return ToolResult(output=_render_blocks(chunk.content))
+        rendered = _render_blocks(chunk.content)
+        metadata: dict[str, Any] | None = None
+        if self.origin is ToolOrigin.BROWSER:
+            browser_meta = _extract_mcp_browser_metadata(
+                chunk, self.descriptor.name, rendered
+            )
+            if browser_meta:
+                metadata = {"browser": browser_meta}
+        return ToolResult(output=rendered, metadata=metadata)
 
 
 def _build_browser_connection(

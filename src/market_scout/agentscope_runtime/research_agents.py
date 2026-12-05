@@ -954,7 +954,12 @@ class Supervisor:
             coordination_limit = max(coordination_limit, len(delegation_scopes) * attempts_per_scope + 1)
         completion = _Completion(coordination_limit)
         ledger = dict(getattr(self, "initial_coverage_ledger", {})) if contract.get("schema_version", 2) >= 3 else {}
-        assessments = {}
+        assessments = {
+            task_id: outcome.assessment["handoff"]
+            for task_id, outcome in results.items()
+            if isinstance(outcome.assessment.get("handoff"), dict)
+        }
+        failed_task_ids: set[str] = set()
         persisted_findings = set(results)
 
         async def persist_deliveries():
@@ -1137,8 +1142,27 @@ class Supervisor:
                 if outcome.termination in {"report_budget_reserved", "report_time_reserved", "fetch_budget_exhausted"}:
                     budget_stop = outcome.termination
                 # 异步 Worker 已提交的回执必须原样重放，包括历史拒收；不重新解释旧结果。
-                assessment = (outcome.assessment["handoff"] if self.team_workers is not None
-                              else await assess_handoff(self.quality, outcome, contract, self.config_provider()))
+                if self.team_workers is not None:
+                    assessment = outcome.assessment["handoff"]
+                else:
+                    sibling_requirement_ids = {
+                        str(rid)
+                        for other_id, other in assignments.items()
+                        if other_id != assignment.task_id
+                        and other_id not in failed_task_ids
+                        and not (
+                            other_id in assessments
+                            and assessments[other_id].get("admission_status") == "rejected"
+                        )
+                        for rid in (other.requirement_ids or [])
+                    }
+                    assessment = await assess_handoff(
+                        self.quality,
+                        outcome,
+                        contract,
+                        self.config_provider(),
+                        sibling_requirement_ids=sibling_requirement_ids,
+                    )
                 if quality_enforced(self.config_provider()) and assessment.get("evaluation_status") == "evaluated":
                     from market_scout.quality.gate import HandoffAssessment
                     ledger = merge_coverage_ledger(ledger, task_id=outcome.task_id,
@@ -1183,8 +1207,10 @@ class Supervisor:
                     result = await execute_inner(assignment)
             except asyncio.CancelledError:
                 # 用户取消会撤销 fence；终态由 run.cancelled 投影。
+                failed_task_ids.add(assignment.task_id)
                 raise
             except Exception as exc:
+                failed_task_ids.add(assignment.task_id)
                 from .team_worker import TaskBudgetStopped
                 if isinstance(exc, TaskBudgetStopped):
                     budget_stop = str(exc)

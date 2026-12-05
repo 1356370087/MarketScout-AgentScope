@@ -133,6 +133,7 @@ class ExtractedDocument(BaseModel):
     candidate_id: str
     requested_url: str
     final_url: str
+    final_url_verified: bool = True
     canonical_url: str
     title: str = ""
     author: str | None = None

@@ -10,6 +10,7 @@ from market_scout.api.admission import LimitedStreamingResponse
 from market_scout.agentscope_runtime.recovery import RecoverySession
 from market_scout.agentscope_runtime.report import enqueue_report_publication
 from market_scout.api.contracts import PublicationRequest
+from market_scout.api.retention import is_purging_snapshot
 from market_scout.events.publications import (
     PublicationEventStore,
     publication_event_payload,
@@ -74,6 +75,8 @@ def build_publication_router(service):
             if not settings.enabled:
                 raise HTTPException(503, "publisher_disabled")
             state, _ = await service.store.load(run_id, principal.user_id)
+            if is_purging_snapshot(state):
+                raise HTTPException(409, "run_purging_in_progress")
             if state.status != "completed":
                 raise HTTPException(409, "run_not_completed")
             publication_format = resolve_publication_format(request.format)
@@ -86,6 +89,8 @@ def build_publication_router(service):
                 service.store, run_id, principal.user_id
             )
             try:
+                if is_purging_snapshot(recovery.snapshot):
+                    raise HTTPException(409, "run_purging_in_progress")
                 job = await enqueue_report_publication(
                     recovery,
                     recovery.snapshot,
@@ -211,6 +216,8 @@ def build_publication_router(service):
         with http_errors():
             store = await store_for(run_id, principal.user_id)
             state, _ = await service.store.load(run_id, principal.user_id)
+            if is_purging_snapshot(state):
+                raise HTTPException(409, "run_purging_in_progress")
             if state.status != "completed":
                 raise HTTPException(409, "run_not_completed")
             job_for(store, publication_id)
@@ -225,6 +232,8 @@ def build_publication_router(service):
 
             recovery = await RecoverySession.open(service.store, run_id, principal.user_id)
             try:
+                if is_purging_snapshot(recovery.snapshot):
+                    raise HTTPException(409, "run_purging_in_progress")
                 async with service.store.transaction(recovery.lease):
                     return JSONResponse(
                         publication_response(await asyncio.to_thread(store.retry, publication_id, on_requeued=requeued)),

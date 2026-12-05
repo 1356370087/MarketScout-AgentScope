@@ -239,7 +239,11 @@ async def _structured(factory: ModelFactory, role: str, prompt: str, schema: typ
 
     if messages is None:
         rules, separator, data = prompt.partition("\nObjective:")
-        messages = [SystemMsg("web_rules", rules), UserMsg("research_data", "Objective:" + data)] if separator and getattr(factory, "research_cache", None) else [UserMsg("user", prompt)]
+        messages = (
+            [SystemMsg("web_rules", rules), UserMsg("research_data", "Objective:" + data)]
+            if separator
+            else [UserMsg("user", prompt)]
+        )
 
     async def handler(current_model: Any, messages: Any, **_: Any):
         try:
@@ -283,6 +287,20 @@ async def _structured(factory: ModelFactory, role: str, prompt: str, schema: typ
     return result
 
 
+def _sanitize_untrusted_field(value: str | None, max_chars: int) -> str:
+    """Drop instruction-shaped lines from untrusted metadata before LLM consumption."""
+    text = str(value or "")[:max_chars]
+    if not text or not inspect_untrusted_content(text):
+        return text
+    kept = [
+        line
+        for line in text.splitlines()
+        if line.strip() and not inspect_untrusted_content(line)
+    ]
+    cleaned = "\n".join(kept).strip()
+    return "" if inspect_untrusted_content(cleaned) else cleaned
+
+
 class NativeWebReranker:
     """语义重排；候选文本是不可信数据。失败回退引擎的确定性启发式。"""
 
@@ -298,8 +316,8 @@ class NativeWebReranker:
             {
                 "candidate_id": c.candidate_id,
                 "url": c.canonical_url,
-                "title": c.title[:200],
-                "snippet": (c.snippet or "")[:400],
+                "title": _sanitize_untrusted_field(c.title, 200),
+                "snippet": _sanitize_untrusted_field(c.snippet, 400),
             }
             for c in candidates
         ]
@@ -338,14 +356,35 @@ class NativeChunkSelector:
         self.factory = factory
 
     async def __call__(self, objective, documents, chunks, limit, per_document):
+        safe_chunks = [c for c in chunks if not inspect_untrusted_content(c.text)]
+        if not safe_chunks:
+            return []
         # Small documents already fit; no additional paid call is needed.
-        if len(chunks) <= limit and all(sum(c.document_id == d for c in chunks) <= per_document for d in documents):
-            return [chunk.chunk_id for chunk in chunks]
-        payload = [{"chunk_id": c.chunk_id, "document_id": c.document_id,
-            "source_title": documents[c.document_id].title, "heading": c.heading,
-            "section_headings": re.findall(r"(?m)^#{1,6}\s+(.+)$", c.text),
-            "preview": c.text[:700] + ("\n…\n" + c.text[-250:] if len(c.text) > 700 else "")}
-            for c in chunks]
+        if len(safe_chunks) <= limit and all(
+            sum(c.document_id == d for c in safe_chunks) <= per_document for d in documents
+        ):
+            return [chunk.chunk_id for chunk in safe_chunks]
+        payload = [
+            {
+                "chunk_id": c.chunk_id,
+                "document_id": c.document_id,
+                "source_title": _sanitize_untrusted_field(
+                    documents[c.document_id].title, 200
+                ),
+                "heading": _sanitize_untrusted_field(c.heading, 200) or None,
+                "section_headings": [
+                    cleaned
+                    for raw in re.findall(r"(?m)^#{1,6}\s+(.+)$", c.text)
+                    if (cleaned := _sanitize_untrusted_field(raw, 200))
+                ],
+                "preview": _sanitize_untrusted_field(
+                    c.text[:700]
+                    + ("\n…\n" + c.text[-250:] if len(c.text) > 700 else ""),
+                    1000,
+                ),
+            }
+            for c in safe_chunks
+        ]
         # Rank bounded batches so a large document cannot exceed model context.
         async def rank(batch):
             prompt = (
@@ -395,8 +434,14 @@ class NativeEvidenceExtractor:
         payload = [
             {
                 "chunk_id": chunk.chunk_id,
-                "source_title": documents[chunk.document_id].title,
-                **({"section_heading": chunk.heading} if self.evidence_fidelity else {}),
+                "source_title": _sanitize_untrusted_field(
+                    documents[chunk.document_id].title, 200
+                ),
+                **(
+                    {"section_heading": _sanitize_untrusted_field(chunk.heading, 200) or None}
+                    if self.evidence_fidelity
+                    else {}
+                ),
                 "locator": (
                     f"page {chunk.page}"
                     if chunk.page

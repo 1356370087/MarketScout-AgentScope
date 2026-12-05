@@ -1607,28 +1607,8 @@ def deterministic_handoff_checks(
         f"{record.get('claim', '')}\n{record.get('supporting_excerpt', '')}"
         for record in accepted_evidence
     )
-    structured_source_urls = {
-        identity
-        for record in accepted_evidence
-        if (identity := _evidence_source_identity(record))
-    }
-    traced_source_count = len(
-        structured_source_urls
-        if source_scope_enforced
-        else set(
-            _URL_RE.findall(f"{compressed}\n{raw_notes}")
-        ).union(structured_source_urls)
-    )
-    metrics = handoff.get("metrics", {})
-    try:
-        reported_source_count = int(metrics.get("sources_read", 0))
-    except (AttributeError, TypeError, ValueError):
-        reported_source_count = 0
-    source_count = (
-        traced_source_count
-        if source_scope_enforced
-        else max(traced_source_count, reported_source_count)
-    )
+    traced_source_count = count_traceable_sources(accepted_evidence)
+    source_count = traced_source_count
     failures: list[str] = []
     candidate_source_urls = _handoff_cited_urls(compressed, accepted_evidence)
     out_of_scope_source_count = 0
@@ -2216,8 +2196,7 @@ async def evaluate_tool_results(
         ):
             result.decision = "retry"
     _attach_quality_provenance(result, configurable, config)
-    if evaluator is None:
-        _record_quality_scores("tool_result", result, config)
+    _record_quality_scores("tool_result", result, config)
     if evaluator is None:
         await publish_task_activity(
             config,
@@ -2344,6 +2323,7 @@ async def evaluate_subagent_handoff(
     *,
     coverage_contract: ResearchCoverageContract | dict[str, Any] | None = None,
     requirement_ids: list[str] | tuple[str, ...] | None = None,
+    sibling_requirement_ids: Iterable[str] | None = None,
     risk_profile: ResearchRiskProfile | None = None,
     evaluator=None,
     _projection_focus: str = "",
@@ -2389,12 +2369,24 @@ async def evaluate_subagent_handoff(
         for requirement_id in owned_requirement_ids
         if requirement_id not in evidence_optional_requirement_ids
     )
-    exclusive_requirement_ids = owned_requirement_ids if evaluator is not None else await _exclusive_requirement_ids(
-        owned_requirement_ids,
-        config=config,
-        configurable=configurable,
-        handoff=handoff,
-    )
+    if sibling_requirement_ids is not None:
+        shared_from_siblings = {str(item) for item in sibling_requirement_ids}
+        exclusive_requirement_ids = tuple(
+            requirement_id
+            for requirement_id in owned_requirement_ids
+            if requirement_id not in shared_from_siblings
+        )
+    else:
+        exclusive_requirement_ids = (
+            owned_requirement_ids
+            if evaluator is not None
+            else await _exclusive_requirement_ids(
+                owned_requirement_ids,
+                config=config,
+                configurable=configurable,
+                handoff=handoff,
+            )
+        )
     shared_requirement_ids = tuple(
         requirement_id
         for requirement_id in owned_requirement_ids
@@ -2591,9 +2583,17 @@ async def evaluate_subagent_handoff(
                     requirements=payload.get("owned_requirements", []), focus_text=focus)
                 visible = {row["evidence_id"] for row in payload["evidence_registry"]}
                 if any(row["evidence_id"] not in visible for row in alternative):
-                    return await evaluate_subagent_handoff(research_topic, handoff, config,
-                        coverage_contract=coverage_contract, requirement_ids=requirement_ids,
-                        risk_profile=risk_profile, evaluator=evaluator, _projection_focus=focus)
+                    return await evaluate_subagent_handoff(
+                        research_topic,
+                        handoff,
+                        config,
+                        coverage_contract=coverage_contract,
+                        requirement_ids=requirement_ids,
+                        sibling_requirement_ids=sibling_requirement_ids,
+                        risk_profile=risk_profile,
+                        evaluator=evaluator,
+                        _projection_focus=focus,
+                    )
         if procedure_ids:
             # Injected/offline evaluators use the same protocol as native calls.
             errors = procedure_protocol_errors(result.procedure_checks, procedure_ids,
@@ -2798,6 +2798,5 @@ async def evaluate_subagent_handoff(
                 resolved_contract=resolved_contract,
             )
     _attach_quality_provenance(result, configurable, config)
-    if evaluator is None:
-        _record_quality_scores("handoff", result, config)
+    _record_quality_scores("handoff", result, config)
     return result

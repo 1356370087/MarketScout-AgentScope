@@ -193,25 +193,77 @@ def protect_tool_output(
     )
 
 
+_DANGEROUS_TAG_NAMES = (
+    "script|style|iframe|object|embed|form|meta|link|svg|math|img|details|base|template"
+)
 _DANGEROUS_BLOCK_RE = re.compile(
-    r"<(script|style|iframe|object|embed|form|meta|link)\b[^>]*>.*?</\1\s*>",
+    rf"<({_DANGEROUS_TAG_NAMES})(?:[\s/][^>]*)?>.*?</\1\s*>",
     re.IGNORECASE | re.DOTALL,
 )
 _DANGEROUS_TAG_RE = re.compile(
-    r"</?(script|style|iframe|object|embed|form|meta|link)\b[^>]*>",
+    rf"</?(?:{_DANGEROUS_TAG_NAMES})(?:[\s/][^>]*)?>",
     re.IGNORECASE,
 )
-_EVENT_HANDLER_RE = re.compile(r"\s+on[a-z]+\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)", re.IGNORECASE)
+_EVENT_HANDLER_RE = re.compile(
+    r"(?:[\s/]+)on[a-z]+\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)",
+    re.IGNORECASE,
+)
 _DANGEROUS_SCHEME_RE = re.compile(r"(?i)(?<![\w])(?:javascript|vbscript|data)\s*:")
+_FENCED_CODE_RE = re.compile(r"(?ms)^([`~]{3,})[^\n]*\n.*?\n\1[ \t]*$")
+_MARKDOWN_LINK_DEST_RE = re.compile(r"(\]\(\s*)([^)\s]+(?:\s+[^)]*)?)(\s*\))")
+_HTML_URL_ATTR_RE = re.compile(
+    r"""(?i)((?:href|src|action|formaction|xlink:href)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))"""
+)
+
+
+def _sanitize_url_destination(raw_url: str) -> str:
+    decoded = html.unescape(raw_url)
+    normalized = re.sub(r"[\x00-\x20]+", "", decoded)
+    match = re.match(r"(?i)^(?:javascript|vbscript|data):(.*)", normalized)
+    if match:
+        return f"blocked:{match.group(1)}"
+    return raw_url
+
+
+def _sanitize_markdown_segment(segment: str) -> str:
+    text = _DANGEROUS_BLOCK_RE.sub("", segment)
+    text = _DANGEROUS_TAG_RE.sub("", text)
+    text = _EVENT_HANDLER_RE.sub("", text)
+
+    def _replace_md_link(match: re.Match[str]) -> str:
+        prefix, body, suffix = match.groups()
+        parts = body.split(None, 1)
+        url_part = _sanitize_url_destination(parts[0])
+        rest = f" {parts[1]}" if len(parts) > 1 else ""
+        return f"{prefix}{url_part}{rest}{suffix}"
+
+    def _replace_html_attr(match: re.Match[str]) -> str:
+        attr_prefix, dq, sq, bare = match.groups()
+        if dq is not None:
+            return f'{attr_prefix}"{_sanitize_url_destination(dq)}"'
+        if sq is not None:
+            return f"{attr_prefix}'{_sanitize_url_destination(sq)}'"
+        return f"{attr_prefix}{_sanitize_url_destination(bare or '')}"
+
+    text = _MARKDOWN_LINK_DEST_RE.sub(_replace_md_link, text)
+    text = _HTML_URL_ATTR_RE.sub(_replace_html_attr, text)
+    text = _DANGEROUS_SCHEME_RE.sub("blocked:", text)
+    return _CONTROL_RE.sub("", text)
 
 
 def sanitize_report_markdown(markdown: str) -> str:
     """Remove active markup and executable URL schemes from report output."""
-    text = _DANGEROUS_BLOCK_RE.sub("", str(markdown or ""))
-    text = _DANGEROUS_TAG_RE.sub("", text)
-    text = _EVENT_HANDLER_RE.sub("", text)
-    text = _DANGEROUS_SCHEME_RE.sub("blocked:", text)
-    return _CONTROL_RE.sub("", text)
+    raw = str(markdown or "")
+    parts: list[str] = []
+    cursor = 0
+    for match in _FENCED_CODE_RE.finditer(raw):
+        if match.start() > cursor:
+            parts.append(_sanitize_markdown_segment(raw[cursor : match.start()]))
+        parts.append(_CONTROL_RE.sub("", match.group(0)))
+        cursor = match.end()
+    if cursor < len(raw):
+        parts.append(_sanitize_markdown_segment(raw[cursor:]))
+    return "".join(parts)
 
 
 def render_evidence_for_model(evidence: ExternalEvidence) -> str:

@@ -282,6 +282,8 @@ def text_document(
     final_url: str | None = None,
     content_type: str = "text/plain",
     extractor: str = "text",
+    *,
+    final_url_verified: bool = True,
 ) -> ExtractedDocument:
     """Keep Markdown, code samples and browser snapshot text verbatim."""
     canonical = canonicalize_url(final_url or candidate.canonical_url)
@@ -296,6 +298,7 @@ def text_document(
         candidate_id=candidate.candidate_id,
         requested_url=candidate.canonical_url,
         final_url=final_url or candidate.canonical_url,
+        final_url_verified=final_url_verified,
         canonical_url=canonical,
         title=candidate.title,
         content_type=content_type,

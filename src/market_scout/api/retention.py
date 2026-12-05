@@ -9,15 +9,29 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import HTTPException
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import delete, func, insert, or_, select, text, update
 
-from market_scout.agentscope_runtime.recovery_store import FenceLost
+from market_scout.agentscope_runtime.recovery_store import FenceLost, digest
 from market_scout.configuration import Configuration
 from market_scout.observability.tracing import SQLiteTraceStore
 from market_scout.report.publication_store import PublicationJobStore
 
 TERMINAL = frozenset({"completed", "failed", "cancelled"})
+PURGE_OPERATION_KEY = "retention:purge"
 logger = logging.getLogger(__name__)
+
+
+def is_purging_snapshot(snapshot) -> bool:
+    """Return whether a snapshot has committed a durable two-phase purge."""
+    application = (
+        snapshot.get("application")
+        if isinstance(snapshot, dict)
+        else getattr(snapshot, "application", None)
+    )
+    if not isinstance(application, dict):
+        return False
+    purge = application.get("purge")
+    return isinstance(purge, dict) and purge.get("state") == "purging"
 
 
 def directory_bytes(root):
@@ -95,13 +109,31 @@ class NativeRunRetention:
         if get_document_settings().configured:
             await release_run_sources(run_id)
 
-    async def _delete_team(self, conn, row):
-        run_id, owner = row["run_id"], row["user_id"]
+    async def _team_member_ids(self, conn, run_id):
+        """Read team member IDs from the bound same-DB, separate-schema team tables.
+
+        Native Teams share the recovery PostgreSQL database (separate schemas)
+        because ``FencedTeamTransport.guard()`` validates ``as_recovery_runs``
+        and mutates business team tables inside one SQL transaction.
+        """
+        runtime = getattr(self.service.pipeline_factory, "runtime", None)
+        if runtime is None:
+            return []
+        return list(
+            (
+                await conn.execute(
+                    text("SELECT member_id FROM research_team_members WHERE run_id=:run"),
+                    {"run": run_id},
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    async def _delete_team_storage(self, run_id, owner, members):
         runtime = getattr(self.service.pipeline_factory, "runtime", None)
         if runtime is None:
             return
-        members = (await conn.execute(text("SELECT member_id FROM research_team_members WHERE run_id=:run"),
-                                      {"run": run_id})).scalars().all()
 
         def identity(*parts):
             return uuid5(NAMESPACE_URL, json.dumps([owner, run_id, *parts])).hex
@@ -111,42 +143,164 @@ class NativeRunRetention:
         for member in members:
             if member != "lead":
                 await runtime.storage.delete_agent(owner, identity("member", member))
-        await runtime.storage.delete_agent(owner, team.leader_agent_id if team else identity("leader-agent"))
+        await runtime.storage.delete_agent(
+            owner, team.leader_agent_id if team else identity("leader-agent")
+        )
+
+    async def _delete_team_sql(self, conn, row):
+        run_id = row["run_id"]
+        runtime = getattr(self.service.pipeline_factory, "runtime", None)
+        if runtime is None:
+            return
         for table in ("research_coordination_receipts", "research_coordination_outbox"):
-            await conn.execute(text(f"DELETE FROM {table} WHERE event_id IN "
-                                    "(SELECT event_id FROM research_coordination_events WHERE run_id=:run)"), {"run": run_id})
-        for table in ("research_coordination_events", "research_coordination_transactions",
-                      "research_team_plans", "research_team_proposals", "research_team_dependencies",
-                      "research_team_tasks", "research_team_members", "research_teams"):
+            await conn.execute(
+                text(
+                    f"DELETE FROM {table} WHERE event_id IN "
+                    "(SELECT event_id FROM research_coordination_events WHERE run_id=:run)"
+                ),
+                {"run": run_id},
+            )
+        for table in (
+            "research_coordination_events",
+            "research_coordination_transactions",
+            "research_team_plans",
+            "research_team_proposals",
+            "research_team_dependencies",
+            "research_team_tasks",
+            "research_team_members",
+            "research_teams",
+        ):
             await conn.execute(text(f"DELETE FROM {table} WHERE run_id=:run"), {"run": run_id})
+
+    async def _begin_purge(self, lease, run_id, path, *, reason):
+        """Phase 1: validate invariants and commit a durable purge job in one short TX."""
+        async with self.store.transaction(lease) as (conn, row):
+            snapshot = dict(row["snapshot"])
+            already_purging = is_purging_snapshot(snapshot)
+            if not already_purging:
+                if snapshot.get("status") not in TERMINAL:
+                    raise HTTPException(409, "run_is_active")
+                jobs = await asyncio.to_thread(
+                    PublicationJobStore(run_id, runs_dir=self.service.runs_dir).list
+                )
+                if any(job.status in {"queued", "running"} for job in jobs):
+                    raise HTTPException(409, "publication_in_progress")
+                purge_record = {
+                    "state": "purging",
+                    "reason": reason,
+                    "started_at": time.time(),
+                    "directory": str(path),
+                }
+                application = dict(snapshot.get("application") or {})
+                application["purge"] = purge_record
+                snapshot["application"] = application
+                await conn.execute(
+                    update(self.store.runs)
+                    .where(self.store._identity(lease))
+                    .values(snapshot=snapshot)
+                )
+                existing_op = (
+                    await conn.execute(
+                        select(self.store.ops.c.key).where(
+                            self.store.ops.c.run_id == run_id,
+                            self.store.ops.c.key == PURGE_OPERATION_KEY,
+                        )
+                    )
+                ).first()
+                if existing_op:
+                    await conn.execute(
+                        update(self.store.ops)
+                        .where(
+                            self.store.ops.c.run_id == run_id,
+                            self.store.ops.c.key == PURGE_OPERATION_KEY,
+                        )
+                        .values(state="started", fence=lease.fence, result=purge_record)
+                    )
+                else:
+                    await conn.execute(
+                        insert(self.store.ops).values(
+                            run_id=run_id,
+                            key=PURGE_OPERATION_KEY,
+                            input_digest=digest({"run_id": run_id, "key": PURGE_OPERATION_KEY}),
+                            kind="retention_purge",
+                            state="started",
+                            replay_safe=1,
+                            fence=lease.fence,
+                            result=purge_record,
+                            reservation={},
+                            actual={},
+                        )
+                    )
+            members = await self._team_member_ids(conn, run_id)
+            return members
+
+    async def _finalize_purge(self, lease, run_id):
+        """Phase 3: remove bound team rows and all recovery rows in one short TX."""
+        async with self.store.transaction(lease) as (conn, row):
+            await self._delete_team_sql(conn, row)
+            for table in (
+                self.store.context_segments,
+                self.store.context_blocks,
+                self.store.ops,
+                self.store.outbox,
+                self.store.decisions,
+                self.store.cursors,
+                self.store.runs,
+            ):
+                await conn.execute(delete(table).where(table.c.run_id == run_id))
 
     async def purge(self, run_id, owner, cfg, *, reason):
         path = self.directory(run_id)
         lease = await self.store.acquire(run_id, owner)
         try:
-            # This existing conditional UPDATE fences both expiry races and
-            # concurrent publication creation until deletion commits.
-            async with self.store.transaction(lease) as (conn, row):
-                if row["snapshot"]["status"] not in TERMINAL:
-                    raise HTTPException(409, "run_is_active")
-                jobs = await asyncio.to_thread(PublicationJobStore(run_id, runs_dir=self.service.runs_dir).list)
-                if any(job.status in {"queued", "running"} for job in jobs):
-                    raise HTTPException(409, "publication_in_progress")
-                await self._release_external(run_id, path)
-                await self._delete_team(conn, row)
-                trace_rows = 0
-                if Path(cfg.trace_store_path).exists():
-                    trace_rows = await asyncio.to_thread(SQLiteTraceStore(cfg.trace_store_path).delete_run, run_id)
-                existed = path.exists()
-                if existed:
-                    await asyncio.to_thread(shutil.rmtree, path)
-                for table in (self.store.context_segments, self.store.context_blocks, self.store.ops,
-                              self.store.outbox, self.store.decisions, self.store.cursors, self.store.runs):
-                    await conn.execute(delete(table).where(table.c.run_id == run_id))
-            return {"run_id": run_id, "status": "deleted", "reason": reason,
-                    "directory_deleted": existed, "trace_rows_deleted": trace_rows}
+            # Phase 1: commit durable purging intent before any irreversible side effect.
+            members = await self._begin_purge(lease, run_id, path, reason=reason)
+            # Phase 2: idempotent external & filesystem cleanup outside open SQL TX.
+            # Run Key ciphertext survives failed revocation until _release_external succeeds.
+            await self._release_external(run_id, path)
+            await self._delete_team_storage(run_id, owner, members)
+            trace_rows = 0
+            if Path(cfg.trace_store_path).exists():
+                trace_rows = await asyncio.to_thread(
+                    SQLiteTraceStore(cfg.trace_store_path).delete_run, run_id
+                )
+            existed = path.exists()
+            if existed:
+                await asyncio.to_thread(shutil.rmtree, path)
+            # Phase 3: finalize SQL deletion under the same run fence.
+            await self._finalize_purge(lease, run_id)
+            return {
+                "run_id": run_id,
+                "status": "deleted",
+                "reason": reason,
+                "directory_deleted": existed,
+                "trace_rows_deleted": trace_rows,
+            }
         finally:
             await self.store.release(lease)
+
+    async def pending_purges(self):
+        """Return runs with a committed durable purge job awaiting completion."""
+        runs = self.store.runs
+        async with self.store.engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    select(runs.c.run_id, runs.c.user_id, runs.c.snapshot).where(
+                        runs.c.snapshot["status"].as_string().in_(TERMINAL)
+                    )
+                )
+            ).mappings().all()
+        return [
+            {
+                "run_id": row["run_id"],
+                "user_id": row["user_id"],
+                "reason": (row["snapshot"].get("application") or {})
+                .get("purge", {})
+                .get("reason", "recovery"),
+            }
+            for row in rows
+            if is_purging_snapshot(row["snapshot"])
+        ]
 
     async def candidates(self):
         runs, events = self.store.runs, self.store.outbox
@@ -164,6 +318,15 @@ class NativeRunRetention:
         return sorted(rows, key=lambda row: (row["ended_at"] if row["ended_at"] is not None else float("inf"), row["run_id"]))
 
     async def sweep(self, cfg):
+        resumed = 0
+        for row in await self.pending_purges():
+            try:
+                await self.purge(row["run_id"], row["user_id"], cfg, reason=row["reason"])
+                resumed += 1
+            except (FenceLost, HTTPException):
+                continue
+            except Exception as error:
+                logger.warning("Pending retention purge retry failed: %s", type(error).__name__)
         candidates = await self.candidates()
         deleted = {"retention": 0, "quota": 0}
         removed = set()
@@ -172,28 +335,40 @@ class NativeRunRetention:
             try:
                 await self.purge(row["run_id"], row["user_id"], cfg, reason=reason)
             except (FenceLost, HTTPException):
-                return
+                return False
             except Exception as error:
                 logger.warning("Native retention cleanup failed: %s", type(error).__name__)
-                return
+                return False
             removed.add(row["run_id"])
             deleted[reason] += 1
+            return True
 
         cutoff = time.time() - cfg.run_retention_days * 86400
         if cfg.run_retention_days > 0:
             for row in candidates:
                 if row["ended_at"] is not None and row["ended_at"] < cutoff:
                     await remove(row, "retention")
-        used = await asyncio.to_thread(directory_bytes, self.service.runs_dir)
+        runs_dir = self.service.runs_dir
+        used = (
+            await asyncio.to_thread(directory_bytes, runs_dir)
+            if runs_dir is not None and runs_dir.exists()
+            else 0
+        )
         quota = cfg.runs_dir_max_bytes
         quota_triggered = quota > 0 and used > quota
-        if quota_triggered:
+        if quota_triggered and runs_dir is not None:
             for row in candidates:
                 if used <= int(quota * 0.9):
                     break
                 if row["run_id"] not in removed:
-                    await remove(row, "quota")
-                    used = await asyncio.to_thread(directory_bytes, self.service.runs_dir)
+                    run_path = runs_dir / row["run_id"]
+                    reclaimable = (
+                        await asyncio.to_thread(directory_bytes, run_path)
+                        if run_path.exists()
+                        else 0
+                    )
+                    if await remove(row, "quota"):
+                        used = max(0, used - reclaimable)
         trace_deleted = 0
         trace_days = cfg.run_retention_days if cfg.trace_retention_days is None else cfg.trace_retention_days
         if trace_days > 0 and Path(cfg.trace_store_path).exists():
@@ -203,7 +378,7 @@ class NativeRunRetention:
                     trace_deleted += int(bool(await asyncio.to_thread(traces.delete_run, row["run_id"])))
             await asyncio.to_thread(traces.checkpoint)
         return {"status": "completed", "deleted_by_age": deleted["retention"], "deleted_by_quota": deleted["quota"],
-                "trace_runs_deleted": trace_deleted, "used_bytes": used,
+                "resumed_purges": resumed, "trace_runs_deleted": trace_deleted, "used_bytes": used,
                 "quota_exceeded": quota_triggered and used > int(quota * 0.9)}
 
     async def loop(self, cfg):

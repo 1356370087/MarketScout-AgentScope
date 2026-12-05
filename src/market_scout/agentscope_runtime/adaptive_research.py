@@ -189,8 +189,25 @@ class AdaptiveResearch:
                     await self.publish(child, "running")
                     with recovery.task(task_id) if recovery else nullcontext():
                         result = await self.researcher.run(child, contract, feedback)
+                    sibling_requirement_ids = {
+                        str(rid)
+                        for other_id, other_ids in self.active.items()
+                        if other_id != task_id
+                        for rid in (other_ids or [])
+                    } | {
+                        str(rid)
+                        for other_id, other_outcome in self.results.items()
+                        if other_id != task_id
+                        and other_outcome.assessment.get("handoff", {}).get("admission_status") != "rejected"
+                        for rid in (other_outcome.requirement_ids or [])
+                    }
                     result.assessment["handoff"] = await assess_handoff(
-                        getattr(self.researcher, "quality", None), result, contract, self.config_provider())
+                        getattr(self.researcher, "quality", None),
+                        result,
+                        contract,
+                        self.config_provider(),
+                        sibling_requirement_ids=sibling_requirement_ids,
+                    )
                     await self.record_delivery(result)
                     self.results[task_id] = result
                     if self.persist_findings:
@@ -228,9 +245,20 @@ class AdaptiveResearch:
                 result = await self.researcher.run(assignment, contract, main_feedback,
                                                    coordination_tools=tools, main=self)
             config = self.config_provider()
+            main_sibling_requirement_ids = {
+                str(rid)
+                for other_outcome in self.results.values()
+                if other_outcome.assessment.get("handoff", {}).get("admission_status") != "rejected"
+                for rid in (other_outcome.requirement_ids or [])
+            }
             with recovery.task(assignment.task_id) if recovery and config.get("metadata", {}).get("run_config_schema_version", 0) >= 25 else nullcontext():
                 result.assessment["handoff"] = await assess_handoff(
-                    getattr(self.researcher, "quality", None), result, contract, config)
+                    getattr(self.researcher, "quality", None),
+                    result,
+                    contract,
+                    config,
+                    sibling_requirement_ids=main_sibling_requirement_ids,
+                )
             state = result.agent_state
             middle = state.setdefault("middle_context", {})
             middle["coverage_ledger"] = self.initial_coverage_ledger

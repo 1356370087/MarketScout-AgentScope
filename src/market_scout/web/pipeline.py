@@ -404,6 +404,7 @@ def _complete_model_evidence(record: EvidenceRecord) -> bool:
         or not 40 <= len(excerpt) <= 1000
         or not COMPLETE_SENTENCE_RE.search(excerpt)
         or inspect_untrusted_content(excerpt)
+        or inspect_untrusted_content(claim)
     ):
         return False
     if claim.casefold() == excerpt.casefold():

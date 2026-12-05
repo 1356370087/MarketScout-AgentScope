@@ -23,19 +23,36 @@ from market_scout.sandbox.internal_api import (
 from market_scout.sandbox.schema import (
     resolve_profile,
 )
+from market_scout.security.network import _is_forbidden_ip
 
 
 def _public_address(address: str) -> bool:
-    ip = ipaddress.ip_address(address)
-    return bool(ip.is_global)
+    return not _is_forbidden_ip(address)
 
 
 class GatewayEgressProxy:
     """Enforce a task's frozen network Profile for arbitrary TCP clients."""
 
-    def __init__(self, runtime: GatewayRuntime) -> None:
+    def __init__(
+        self,
+        runtime: GatewayRuntime,
+        *,
+        max_duration_seconds: float = 120.0,
+        idle_timeout_seconds: float = 30.0,
+        max_http_request_bytes: int = 8 * 1024 * 1024,
+        max_http_response_bytes: int = 16 * 1024 * 1024,
+        max_connect_bytes: int = 32 * 1024 * 1024,
+        max_concurrent_per_task: int = 16,
+    ) -> None:
         """Bind proxy authorization to the Gateway run/token registry."""
         self.runtime = runtime
+        self.max_duration_seconds = max_duration_seconds
+        self.idle_timeout_seconds = idle_timeout_seconds
+        self.max_http_request_bytes = max_http_request_bytes
+        self.max_http_response_bytes = max_http_response_bytes
+        self.max_connect_bytes = max_connect_bytes
+        self.max_concurrent_per_task = max_concurrent_per_task
+        self._active_per_task: dict[tuple[str, str], int] = {}
 
     @staticmethod
     def _normalize_host(host: str) -> str:
@@ -174,6 +191,7 @@ class GatewayEgressProxy:
             400: "Bad Request",
             403: "Forbidden",
             407: "Proxy Authentication Required",
+            429: "Too Many Requests",
             500: "Internal Server Error",
         }.get(status, "Error")
         headers = [
@@ -192,6 +210,8 @@ class GatewayEgressProxy:
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """Process one bounded HTTP or CONNECT proxy connection."""
         upstream_writer = None
+        response_started = False
+        slot_key: tuple[str, str] | None = None
         try:
             raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
             if len(raw) > 65_536:
@@ -220,7 +240,7 @@ class GatewayEgressProxy:
             if "transfer-encoding" in headers:
                 raise ValueError("sandbox_proxy_chunked_body_denied")
             content_length = int(headers.get("content-length", "0"))
-            if content_length < 0:
+            if content_length < 0 or content_length > self.max_http_request_bytes:
                 raise ValueError("sandbox_proxy_invalid_body_length")
             authorization = headers.get("proxy-authorization", "")
             if not authorization.startswith("Bearer "):
@@ -248,6 +268,14 @@ class GatewayEgressProxy:
             unverified_claims = decode_task_token(
                 authorization[7:], self.runtime.keys.task_token
             )
+            candidate_slot = (unverified_claims.run_id, unverified_claims.task_id)
+            if self._active_per_task.get(candidate_slot, 0) >= self.max_concurrent_per_task:
+                await self._reply(writer, 429, "sandbox_proxy_concurrency_limit")
+                return
+            self._active_per_task[candidate_slot] = (
+                self._active_per_task.get(candidate_slot, 0) + 1
+            )
+            slot_key = candidate_slot
             operation_id = (
                 f"proxy:{unverified_claims.task_id}:{host.lower()}:{port}"
             )
@@ -273,6 +301,7 @@ class GatewayEgressProxy:
             if method.upper() == "CONNECT":
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await writer.drain()
+                response_started = True
             else:
                 filtered = [
                     f"{method} {path} {version}",
@@ -290,9 +319,23 @@ class GatewayEgressProxy:
                 upstream_writer.write("\r\n".join(filtered).encode("iso-8859-1"))
                 await upstream_writer.drain()
 
-            async def copy(source, destination):
+            transferred = [0]
+
+            async def copy(source, destination, *, max_bytes: int, mark_started: bool = False):
+                nonlocal response_started
                 try:
-                    while data := await source.read(64 * 1024):
+                    while True:
+                        data = await asyncio.wait_for(
+                            source.read(64 * 1024),
+                            timeout=self.idle_timeout_seconds,
+                        )
+                        if not data:
+                            break
+                        transferred[0] += len(data)
+                        if transferred[0] > max_bytes:
+                            raise ValueError("sandbox_proxy_byte_limit_exceeded")
+                        if mark_started:
+                            response_started = True
                         destination.write(data)
                         await destination.drain()
                 finally:
@@ -300,27 +343,44 @@ class GatewayEgressProxy:
                         destination.close()
 
             if method.upper() == "CONNECT":
-                await asyncio.gather(
-                    copy(reader, upstream_writer),
-                    copy(upstream_reader, writer),
-                )
+                async with asyncio.timeout(self.max_duration_seconds):
+                    await asyncio.gather(
+                        copy(reader, upstream_writer, max_bytes=self.max_connect_bytes),
+                        copy(upstream_reader, writer, max_bytes=self.max_connect_bytes),
+                    )
             else:
                 # Forward exactly one framed request. Bytes after its body may
                 # be a pipelined request with a different method or destination.
-                while content_length:
-                    data = await asyncio.wait_for(
-                        reader.readexactly(min(content_length, 64 * 1024)), timeout=10
+                async with asyncio.timeout(self.max_duration_seconds):
+                    while content_length:
+                        data = await asyncio.wait_for(
+                            reader.readexactly(min(content_length, 64 * 1024)),
+                            timeout=self.idle_timeout_seconds,
+                        )
+                        upstream_writer.write(data)
+                        await upstream_writer.drain()
+                        content_length -= len(data)
+                    await copy(
+                        upstream_reader,
+                        writer,
+                        max_bytes=self.max_http_response_bytes,
+                        mark_started=True,
                     )
-                    upstream_writer.write(data)
-                    await upstream_writer.drain()
-                    content_length -= len(data)
-                await copy(upstream_reader, writer)
         except Exception as exc:  # noqa: BLE001 - proxy must return a bounded denial
-            with suppress(Exception):
-                await self._reply(writer, 403, str(exc)[:200])
+            if not response_started:
+                with suppress(Exception):
+                    await self._reply(writer, 403, str(exc)[:200])
         finally:
+            if slot_key is not None:
+                remaining = self._active_per_task.get(slot_key, 1) - 1
+                if remaining <= 0:
+                    self._active_per_task.pop(slot_key, None)
+                else:
+                    self._active_per_task[slot_key] = remaining
             if upstream_writer is not None:
                 upstream_writer.close()
+                with suppress(Exception):
+                    await upstream_writer.wait_closed()
             writer.close()
             with suppress(Exception):
                 await writer.wait_closed()

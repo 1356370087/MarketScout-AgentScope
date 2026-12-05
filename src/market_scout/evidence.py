@@ -216,14 +216,41 @@ def contract_requires_official_sources(coverage_contract: object) -> bool:
     )
 
 
-def _url_is_negated(requirement_text: str, match_start: int) -> bool:
+_CLAUSE_SEPARATOR_RE = re.compile(
+    r"[\n。;；!！?？]|(?<!\b[A-Za-z])\.(?=\s|$)"
+)
+
+
+def _url_spans(requirement_text: str) -> list[tuple[int, int, str]]:
+    """Locate URL spans while keeping trailing sentence punctuation outside the URL."""
+    spans: list[tuple[int, int, str]] = []
+    for match in _CONTRACT_URL_RE.finditer(requirement_text):
+        trimmed = match.group(0).rstrip(".,;:!?")
+        if trimmed:
+            spans.append((match.start(), match.start() + len(trimmed), trimmed))
+    return spans
+
+
+def _url_is_negated(
+    requirement_text: str,
+    match_start: int,
+    *,
+    url_spans: list[tuple[int, int, str]] | None = None,
+) -> bool:
     """Return whether a URL is in the current clause's explicit deny context."""
     prefix = requirement_text[:match_start]
-    clause_start = max(
-        prefix.rfind(separator)
-        for separator in ("\n", ".", "。", ";", "；", "!", "！", "?", "？")
-    )
-    return bool(_NEGATED_SOURCE_CLAUSE_RE.search(prefix[clause_start + 1 :]))
+    spans = url_spans if url_spans is not None else _url_spans(requirement_text)
+    masked = list(prefix)
+    for start, end, _ in spans:
+        if start >= match_start:
+            break
+        for index in range(start, min(end, match_start)):
+            masked[index] = " "
+    masked_prefix = "".join(masked)
+    clause_start = 0
+    for boundary in _CLAUSE_SEPARATOR_RE.finditer(masked_prefix):
+        clause_start = boundary.end()
+    return bool(_NEGATED_SOURCE_CLAUSE_RE.search(masked_prefix[clause_start:]))
 
 
 def _canonical_scope_url(value: str) -> str:
@@ -252,11 +279,12 @@ def compile_source_scope(coverage_contract: object) -> SourceScope:
     allowed_urls: set[str] = set()
     denied_urls: set[str] = set()
     for text in _contract_requirement_texts(coverage_contract):
-        for match in _CONTRACT_URL_RE.finditer(text):
-            canonical = _canonical_scope_url(match.group(0))
+        spans = _url_spans(text)
+        for start, _, raw_url in spans:
+            canonical = _canonical_scope_url(raw_url)
             if not canonical:
                 continue
-            if _url_is_negated(text, match.start()):
+            if _url_is_negated(text, start, url_spans=spans):
                 denied_urls.add(canonical)
             else:
                 allowed_urls.add(canonical)
