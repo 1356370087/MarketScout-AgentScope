@@ -206,11 +206,14 @@ class DockerControllerRuntime:
         self.client = docker_client
         self.configurable = configurable
         self.bundle = load_policy_bundle(configurable.sandbox_policy_path)
-        self.keys = SandboxDerivedKeys.from_root(configurable.sandbox_root_signing_key or "")
+        self.keys = SandboxDerivedKeys.from_env(
+            configurable.sandbox_root_signing_key or "", role="controller"
+        )
         self.gateway_container = gateway_container or config_getenv(
             "SANDBOX_GATEWAY_CONTAINER", "sandbox-gateway"
         )
         self.nonces = NonceReplayCache()
+        self._admission_lock = threading.Lock()
         self._collection_lock = threading.Lock()
         self._collection_leases: dict[str, float] = {}
 
@@ -243,11 +246,12 @@ class DockerControllerRuntime:
 
     def _authorize(self, request: ControllerRunRequest) -> tuple[SandboxProfile, Any]:
         validate_timestamp(request.service_timestamp)
+        controller_key = self.keys.controller_service_auth or self.keys.service_auth
         if not verify_payload(
-            request.signed_payload(), request.service_signature, self.keys.service_auth
+            request.signed_payload(), request.service_signature, controller_key
         ):
             raise ValueError("sandbox_service_auth_invalid")
-        claims = decode_task_token(request.task_token, self.keys.task_token)
+        claims = decode_task_token(request.task_token, self.keys)
         self.nonces.consume(
             claims.jti,
             request.service_nonce,
@@ -315,8 +319,9 @@ class DockerControllerRuntime:
     ) -> None:
         """Validate one API-to-Controller control operation and its nonce."""
         validate_timestamp(request.service_timestamp)
+        controller_key = self.keys.controller_service_auth or self.keys.service_auth
         if not verify_payload(
-            request.signed_payload(), request.service_signature, self.keys.service_auth
+            request.signed_payload(), request.service_signature, controller_key
         ):
             raise ValueError("sandbox_service_auth_invalid")
         self.nonces.consume(
@@ -494,6 +499,18 @@ class DockerControllerRuntime:
     def create(self, request: ControllerRunRequest) -> ControllerCreateResponse:
         """Create one task idempotently and return before the Worker starts."""
         profile, _claims = self._authorize(request)
+        if not profile.runtime.worker_image_digest:
+            raise ValueError("sandbox_worker_image_retired")
+        admission_lock = getattr(self, "_admission_lock", None)
+        if admission_lock is None:
+            admission_lock = threading.Lock()
+            self._admission_lock = admission_lock
+        with admission_lock:
+            return self._create_locked(request, profile)
+
+    def _create_locked(
+        self, request: ControllerRunRequest, profile: SandboxProfile
+    ) -> ControllerCreateResponse:
         labels = self._labels(request)
         labels["com.marketscout.sandbox.deadline_at"] = str(
             time.time() + profile.resources.timeout_seconds
@@ -1203,13 +1220,26 @@ def create_controller_app(runtime: DockerControllerRuntime) -> FastAPI:
     async def healthz() -> dict[str, Any]:
         images = {}
         for profile_id, profile in runtime.bundle.profiles.items():
+            digest = profile.runtime.worker_image_digest
+            if not digest:
+                images[profile_id] = {"ready": True, "configured": False}
+                continue
             try:
-                image = await asyncio.to_thread(
-                    runtime.client.images.get, profile.runtime.worker_image_digest
-                )
+                image = await asyncio.to_thread(runtime.client.images.get, digest)
                 images[profile_id] = {"ready": True, "image_id": image.id}
             except Exception as exc:  # noqa: BLE001 - readiness must report exact failure
                 images[profile_id] = {"ready": False, "error": str(exc)[:500]}
+        team_image_name = (config_getenv("AS_TEAM_WORKER_IMAGE") or "").strip()
+        if team_image_name:
+            try:
+                team_image = await asyncio.to_thread(
+                    runtime.client.images.get, team_image_name
+                )
+                team_worker = {"ready": True, "configured": True, "image_id": team_image.id}
+            except Exception as exc:  # noqa: BLE001 - readiness reports missing team image
+                team_worker = {"ready": False, "configured": True, "error": str(exc)[:500]}
+        else:
+            team_worker = {"ready": True, "configured": False}
         try:
             gateway = await asyncio.to_thread(
                 runtime.client.containers.get, runtime.gateway_container
@@ -1223,6 +1253,7 @@ def create_controller_app(runtime: DockerControllerRuntime) -> FastAPI:
             admission = {"ready": False, "error": str(exc)[:500]}
         ready = (
             all(item["ready"] for item in images.values())
+            and bool(team_worker["ready"])
             and gateway_ready
             and bool(admission.get("ready"))
         )
@@ -1231,6 +1262,7 @@ def create_controller_app(runtime: DockerControllerRuntime) -> FastAPI:
             "deployment_id": runtime.bundle.deployment_id,
             "policy_digest": policy_digest(runtime.bundle),
             "images": images,
+            "team_worker": team_worker,
             "gateway_ready": gateway_ready,
             "admission": admission,
         }
@@ -1295,6 +1327,21 @@ def create_controller_app(runtime: DockerControllerRuntime) -> FastAPI:
     return app
 
 
+def _harden_controller_socket(socket_path: str, *, mode: int = 0o660) -> None:
+    """Restrict the controller Unix socket to owner+group instead of world-writable."""
+    if not os.path.exists(socket_path):
+        return
+    gid_raw = (config_getenv("SANDBOX_CONTROLLER_SOCKET_GID") or "").strip()
+    if gid_raw and hasattr(os, "chown"):
+        gid = int(gid_raw)
+        if gid <= 0:
+            raise ValueError("sandbox_controller_socket_gid_must_be_positive")
+        with suppress(PermissionError, OSError):
+            os.chown(socket_path, -1, gid)
+    with suppress(OSError):
+        os.chmod(socket_path, mode)
+
+
 def main() -> None:
     """Run the controller on its administrator-configured Unix socket."""
     import docker
@@ -1306,12 +1353,19 @@ def main() -> None:
     runtime = DockerControllerRuntime(
         docker_client=docker.from_env(), configurable=configurable
     )
-    # api 容器以非 root uid 运行，connect(2) 需要对 socket 文件的写位；
-    # uvicorn 按进程 umask 创建 UDS，这里放宽到 0777 才允许跨 uid 连接。
-    os.umask(0o000)
+    app = create_controller_app(runtime)
+    socket_path = configurable.sandbox_controller_socket
+
+    @app.on_event("startup")
+    async def harden_uds_socket() -> None:
+        _harden_controller_socket(socket_path, mode=0o660)
+
+    # 使用 0o007 收紧进程默认 umask（0660 组可连接），不再放宽为 0o000。
+    # API 容器以同组 GID（SANDBOX_CONTROLLER_SOCKET_GID，默认 marketscout 组）连接。
+    os.umask(0o007)
     uvicorn.run(
-        create_controller_app(runtime),
-        uds=configurable.sandbox_controller_socket,
+        app,
+        uds=socket_path,
         log_level="info",
     )
 

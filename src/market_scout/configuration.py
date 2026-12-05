@@ -2327,12 +2327,23 @@ class Configuration(BaseModel):
         # Native synchronous and team researchers both use governed Gateway
         # ports. ProductionRunFactory verifies those ports and SQL accounting;
         # scheduling mode is independent of the sandbox security boundary.
-        if not self.sandbox_root_signing_key:
-            raise ValueError("sandbox_unavailable:root_signing_key")
         from market_scout.sandbox.crypto import decode_root_key
         from market_scout.sandbox.schema import load_policy_bundle
 
-        decode_root_key(self.sandbox_root_signing_key)
+        scoped_present = any(
+            (config_environment.get(name) or "").strip()
+            for name in (
+                "SANDBOX_GATEWAY_SERVICE_KEY",
+                "SANDBOX_CONTROLLER_SERVICE_KEY",
+                "SANDBOX_WORKER_TOKEN_AUTH_KEY",
+                "SANDBOX_TASK_TOKEN_PRIVATE_KEY",
+                "SANDBOX_TASK_TOKEN_PUBLIC_KEY",
+            )
+        )
+        if self.sandbox_root_signing_key:
+            decode_root_key(self.sandbox_root_signing_key)
+        elif not scoped_present:
+            raise ValueError("sandbox_unavailable:root_signing_key")
         load_policy_bundle(self.sandbox_policy_path)
         return self
 

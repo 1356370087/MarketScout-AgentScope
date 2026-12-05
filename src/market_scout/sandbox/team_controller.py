@@ -15,6 +15,66 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from market_scout.sandbox.crypto import sign_payload
+from market_scout.sandbox.schema import RuntimePolicy, SandboxProfile
+
+
+def _resolve_team_profile(runtime) -> SandboxProfile:
+    """Resolve the active sandbox profile or safe hardened defaults."""
+    bundle = getattr(runtime, "bundle", None)
+    profiles = getattr(bundle, "profiles", None)
+    default_name = getattr(bundle, "default_profile", None)
+    if isinstance(profiles, dict) and default_name in profiles:
+        return profiles[default_name]
+    return SandboxProfile(runtime=RuntimePolicy())
+
+
+def _parse_non_root_user(raw: str) -> tuple[int, int]:
+    """Require an explicit numeric non-root uid:gid specification."""
+    value = raw.strip()
+    if ":" not in value:
+        raise ValueError("team_worker_user_must_be_uid_gid")
+    uid_str, gid_str = value.split(":", 1)
+    try:
+        uid = int(uid_str)
+        gid = int(gid_str)
+    except ValueError as exc:
+        raise ValueError("team_worker_user_must_be_numeric") from exc
+    if uid <= 0 or gid <= 0:
+        raise ValueError("team_worker_user_must_be_non_root")
+    return uid, gid
+
+
+def _team_container_hardening(runtime) -> dict:
+    """Build mandatory container hardening options for any swappable team image."""
+    profile = _resolve_team_profile(runtime)
+    raw_user = (config_environment.get("AS_TEAM_WORKER_USER") or "").strip()
+    if raw_user:
+        uid, gid = _parse_non_root_user(raw_user)
+    else:
+        uid, gid = profile.runtime.uid, profile.runtime.gid
+        if uid <= 0 or gid <= 0:
+            raise ValueError("team_worker_user_must_be_non_root")
+    security_opt = ["no-new-privileges:true"]
+    seccomp_profile = (
+        (config_environment.get("AS_TEAM_WORKER_SECCOMP_PROFILE") or "").strip()
+        or profile.runtime.seccomp_profile
+    )
+    if seccomp_profile:
+        security_opt.append(f"seccomp={seccomp_profile}")
+    tmpfs_opts = (
+        f"rw,noexec,nosuid,nodev,size={profile.resources.tmp_bytes},uid={uid},gid={gid}"
+    )
+    return {
+        "user": f"{uid}:{gid}",
+        "read_only": bool(profile.runtime.read_only_rootfs),
+        "tmpfs": {"/tmp": tmpfs_opts},
+        "mem_limit": profile.resources.memory_bytes,
+        "memswap_limit": profile.resources.memory_bytes,
+        "nano_cpus": int(profile.resources.cpu_cores * 1_000_000_000),
+        "pids_limit": profile.resources.pids,
+        "cap_drop": ["ALL"],
+        "security_opt": security_opt,
+    }
 
 
 class TeamRequest(BaseModel):
@@ -92,6 +152,7 @@ def install_team_routes(app, runtime):
             Mount(**item)
             for item in json.loads(config_environment.get("AS_TEAM_CONTROLLER_MOUNTS", "[]"))
         ]
+        hardening = _team_container_hardening(runtime)
         runtime.client.containers.run(
             image,
             ["python", "-m", "market_scout.agentscope_runtime.team_executor"],
@@ -105,8 +166,7 @@ def install_team_routes(app, runtime):
             environment=environment,
             network=config_environment.get("AS_TEAM_WORKER_NETWORK"),
             mounts=mounts,
-            cap_drop=["ALL"],
-            security_opt=["no-new-privileges:true"],
+            **hardening,
         )
         return {"status": "started"}
 
@@ -145,8 +205,12 @@ class ControllerTeamLauncher:
             service_nonce=secrets.token_urlsafe(24),
             service_signature="pending",
         )
+        controller_key = (
+            getattr(self.client.keys, "controller_service_auth", b"")
+            or self.client.keys.service_auth
+        )
         request.service_signature = sign_payload(
-            request.signed_payload(), self.client.keys.service_auth
+            request.signed_payload(), controller_key
         )
         return await self.client._post("/v1/team/ensure", request)
 

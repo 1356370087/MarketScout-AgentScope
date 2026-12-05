@@ -37,6 +37,7 @@ services:
     environment:
       SANDBOX_GATEWAY_CONTAINER: ${COMPOSE_PROJECT_NAME:-marketscout-agentscope}-sandbox-gateway
       AS_TEAM_WORKER_IMAGE: marketscout-api:local
+      AS_TEAM_WORKER_USER: "10001:10001"
       AS_TEAM_PROJECT: ${COMPOSE_PROJECT_NAME:-marketscout-agentscope}
       AS_TEAM_WORKER_ENV_FILE: /run/native-team.env
       AS_TEAM_WORKER_NETWORK: ${COMPOSE_PROJECT_NAME:-marketscout-agentscope}_default

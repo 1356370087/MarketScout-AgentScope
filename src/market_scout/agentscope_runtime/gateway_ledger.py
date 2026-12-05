@@ -269,16 +269,19 @@ class SQLGatewayLedger:
         return result
 
 
-async def authorize_gateway_ledger(request, ledger, root_key, replay):
+async def authorize_gateway_ledger(request, ledger, root_key, replay, *, key_purpose="gateway"):
     """Share signature, nonce and live lease checks with the compatibility host."""
     try:
         validate_timestamp(request.service_timestamp)
-        if not root_key:
-            raise ValueError("missing signing key")
-        signing_key = SandboxDerivedKeys.from_root(root_key).service_auth
+        keys = SandboxDerivedKeys.from_env(root_key or "", role="api")
+        signing_key = (
+            keys.worker_token_auth if key_purpose == "worker" else keys.service_auth
+        )
         if not verify_payload(request.signed_payload(), request.service_signature, signing_key):
             raise ValueError("invalid service signature")
-        replay.consume("native-gateway", request.service_nonce, expires_at=time.time() + 60)
+        replay.consume(
+            f"native-{key_purpose}", request.service_nonce, expires_at=time.time() + 60
+        )
     except ValueError:
         raise HTTPException(401, "sandbox_service_auth_invalid") from None
     lease = ledger.recovery.lease
@@ -290,6 +293,71 @@ async def authorize_gateway_ledger(request, ledger, root_key, replay):
     except FenceLost:
         raise HTTPException(409, "stale_fence") from None
     return ledger
+
+
+async def issue_worker_task_token(request, ledger, root_key, replay):
+    """Issue/renew a short-lived Ed25519 task token for an authenticated team worker."""
+    await authorize_gateway_ledger(
+        request, ledger, root_key, replay, key_purpose="worker"
+    )
+    if request.task_id == "supervisor":
+        raise HTTPException(403, "worker_cannot_mint_supervisor_token")
+    if request.member_id:
+        from sqlalchemy import text
+
+        try:
+            async with ledger.recovery.store.transaction(ledger.recovery.lease) as (conn, _):
+                member_row = (
+                    await conn.execute(
+                        text(
+                            "SELECT 1 FROM research_team_members "
+                            "WHERE run_id=:run AND member_id=:member"
+                        ),
+                        {"run": request.run_id, "member": request.member_id},
+                    )
+                ).first()
+                if member_row is None:
+                    raise HTTPException(403, "team_member_not_registered")
+                task_row = (
+                    await conn.execute(
+                        text(
+                            "SELECT owner FROM research_team_tasks "
+                            "WHERE run_id=:run AND task_id=:task"
+                        ),
+                        {"run": request.run_id, "task": request.task_id},
+                    )
+                ).first()
+                if task_row is not None and task_row[0] not in {None, request.member_id}:
+                    raise HTTPException(403, "team_task_owner_mismatch")
+        except FenceLost:
+            raise HTTPException(409, "stale_fence") from None
+    from market_scout.agentscope_runtime.sandbox_policy import CapabilityTokenIssuer
+    from market_scout.configuration import Configuration
+    from market_scout.sandbox.schema import policy_digest, resolve_profile
+
+    cfg = Configuration.from_runnable_config(getattr(ledger, "config", None))
+    bundle, profile_id, profile = resolve_profile(cfg)
+    ttl = min(
+        float(request.ttl_seconds or 300.0),
+        600.0,
+        float(profile.resources.timeout_seconds + 60),
+    )
+    issuer = CapabilityTokenIssuer.from_env(root_key or cfg.sandbox_root_signing_key or "")
+    token, claims = issuer.issue(
+        run_id=request.run_id,
+        task_id=request.task_id,
+        fence_token=request.fence_token,
+        profile_id=profile_id,
+        policy_digest=policy_digest(bundle),
+        ttl_seconds=ttl,
+    )
+    return {
+        "task_token": token,
+        "expires_at": claims.expires_at,
+        "jti": claims.jti,
+        "profile_id": claims.profile_id,
+        "policy_digest": claims.policy_digest,
+    }
 
 
 async def research_data_response(ledger, request):
@@ -382,5 +450,14 @@ def build_gateway_ledger_router(resolve, root_key):
     async def fail(request: BudgetFailRequest):
         await authorize(request)
         return {"status": "awaiting_receipt"}
+
+    from market_scout.sandbox.internal_api import TaskTokenIssueRequest
+
+    @router.post("/tokens/issue")
+    async def issue_token(request: TaskTokenIssueRequest):
+        ledger = await resolve(request.run_id)
+        if ledger is None:
+            raise HTTPException(404, "run_not_active")
+        return await issue_worker_task_token(request, ledger, root_key, replay)
 
     return router

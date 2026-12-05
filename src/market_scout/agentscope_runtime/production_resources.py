@@ -20,7 +20,10 @@ from market_scout.agentscope_runtime.models import (
     ModelFactory,
 )
 from market_scout.agentscope_runtime.production import RunResources
-from market_scout.agentscope_runtime.sandbox_policy import CapabilityTokenIssuer
+from market_scout.agentscope_runtime.sandbox_policy import (
+    CapabilityTokenIssuer,
+    RemoteTaskTokenClient,
+)
 from market_scout.configuration import Configuration
 from market_scout.models.catalog import (
     LiteLLMModelCatalogClient,
@@ -176,27 +179,100 @@ def production_resources(runs_dir, *, launcher_factory=None, worker_task_id=None
         if embedding_model:
             names = sorted({*names, embedding_model})
         run_id, fence = recovery.lease.run_id, recovery.lease.fence
-        issuer = CapabilityTokenIssuer.from_root_key(cfg.sandbox_root_signing_key or "")
         bundle, profile_id, profile = resolve_profile(cfg)
-        tokens = {}
+        tokens: dict[str, tuple[SecretStr, float]] = {}
+        is_worker = worker_task_id is not None or worker_member_id is not None
+        has_local_private = bool((os.getenv("SANDBOX_TASK_TOKEN_PRIVATE_KEY") or "").strip())
+        use_remote_tokens = is_worker and not has_local_private and (
+            bool((os.getenv("SANDBOX_WORKER_TOKEN_AUTH_KEY") or "").strip())
+            or os.getenv("SANDBOX_REMOTE_TASK_TOKENS", "").strip().lower() in {"1", "true", "yes"}
+            or not (cfg.sandbox_root_signing_key or "").strip()
+        )
+        remote_token_client: RemoteTaskTokenClient | None = None
+        issuer: CapabilityTokenIssuer | None = None
+        if use_remote_tokens:
+            from market_scout.sandbox.crypto import SandboxDerivedKeys
 
-        def token_for(task_id):
+            worker_keys = SandboxDerivedKeys.from_env(
+                cfg.sandbox_root_signing_key or "", role="worker"
+            )
+            remote_token_client = RemoteTaskTokenClient(
+                os.getenv("SANDBOX_API_INTERNAL_URL", "http://api:2024"),
+                worker_auth_key=worker_keys.worker_token_auth,
+            )
+        else:
+            issuer = CapabilityTokenIssuer.from_env(cfg.sandbox_root_signing_key or "")
+
+        token_ttl_seconds = min(
+            300.0 if use_remote_tokens else float(profile.resources.timeout_seconds + 60),
+            float(profile.resources.timeout_seconds + 60),
+        )
+
+        async def ensure_token(task_id: str) -> SecretStr:
             if task_id not in tokens or tokens[task_id][1] <= time.time() + 30:
-                token, _ = issuer.issue(
+                if remote_token_client is not None:
+                    token, expires_at = await remote_token_client.issue(
+                        run_id=run_id,
+                        task_id=task_id,
+                        fence_token=fence,
+                        member_id=worker_member_id,
+                        ttl_seconds=token_ttl_seconds,
+                    )
+                    tokens[task_id] = (SecretStr(token), expires_at)
+                else:
+                    assert issuer is not None
+                    token, claims = issuer.issue(
+                        run_id=run_id,
+                        task_id=task_id,
+                        fence_token=fence,
+                        profile_id=profile_id,
+                        policy_digest=policy_digest(bundle),
+                        ttl_seconds=token_ttl_seconds,
+                    )
+                    tokens[task_id] = (SecretStr(token), claims.expires_at)
+            return tokens[task_id][0]
+
+        def token_for(task_id: str) -> SecretStr:
+            if task_id in tokens and tokens[task_id][1] > time.time() + 30:
+                return tokens[task_id][0]
+            if issuer is not None:
+                token, claims = issuer.issue(
                     run_id=run_id,
                     task_id=task_id,
                     fence_token=fence,
                     profile_id=profile_id,
                     policy_digest=policy_digest(bundle),
-                    ttl_seconds=float(profile.resources.timeout_seconds + 60),
+                    ttl_seconds=token_ttl_seconds,
                 )
-                tokens[task_id] = (
-                    SecretStr(token),
-                    time.time() + profile.resources.timeout_seconds + 60,
-                )
-            return tokens[task_id][0]
+                tokens[task_id] = (SecretStr(token), claims.expires_at)
+                return tokens[task_id][0]
+            if task_id in tokens:
+                return tokens[task_id][0]
+            raise RuntimeError("remote_task_token_not_initialized")
 
         async with AsyncExitStack() as stack:
+            if remote_token_client is not None:
+                stack.push_async_callback(remote_token_client.aclose)
+                initial_task_id = worker_task_id or (
+                    f"member:{worker_member_id}" if worker_member_id else None
+                )
+                if initial_task_id:
+                    await ensure_token(initial_task_id)
+
+                async def renew_worker_tokens():
+                    while True:
+                        await asyncio.sleep(max(10.0, token_ttl_seconds / 2.0))
+                        for active_task_id in list(tokens):
+                            await ensure_token(active_task_id)
+
+                token_refresher = asyncio.create_task(renew_worker_tokens())
+
+                async def stop_token_refresher():
+                    token_refresher.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await token_refresher
+
+                stack.push_async_callback(stop_token_refresher)
             if worker_task_id is None and worker_member_id is None:
                 settings = RunKeySettings.from_env()
                 manager = RunKeyManager(
@@ -261,6 +337,7 @@ def production_resources(runs_dir, *, launcher_factory=None, worker_task_id=None
                 frozen, credentials = split_gateway_registration(config)
                 credentials["LITELLM_RUN_KEY"] = lease.key
                 control = SandboxGatewayControlClient(cfg)
+                stack.push_async_callback(control.aclose)
                 # Register cleanup before sending: a timeout may follow successful registration.
                 stack.push_async_callback(
                     control.unregister_run, run_id=run_id, fence_token=fence
@@ -377,7 +454,7 @@ def production_resources(runs_dir, *, launcher_factory=None, worker_task_id=None
                     scoped,
                     set(),
                     gateway_url=cfg.sandbox_gateway_url,
-                    task_token=token_for(task_id),
+                    task_token=await ensure_token(task_id),
                 )
                 return tools
 
@@ -398,7 +475,7 @@ def production_resources(runs_dir, *, launcher_factory=None, worker_task_id=None
                 while True:
                     try:
                         return await GatewayToolProxy(
-                            tool, cfg.sandbox_gateway_url, token_for(task_id)
+                            tool, cfg.sandbox_gateway_url, await ensure_token(task_id)
                         ).call(input, context)
                     except ApprovalPendingError:
                         await asyncio.sleep(0.25)

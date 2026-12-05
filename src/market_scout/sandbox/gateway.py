@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -71,6 +72,7 @@ from market_scout.sandbox.schema import (
     command_policy_decision,
     domain_matches,
     filesystem_path_allowed,
+    policy_digest,
     resolve_profile,
     tool_policy_decision,
 )
@@ -386,12 +388,25 @@ class RemoteBudgetGate:
 
 
 class GatewayRuntime:
-    """Run registry, token verifier and physical model invocation owner."""
+    """Run registry, token verifier and physical model/tool invocation owner.
+
+    Trust boundary:
+    - Holds ``DOCUMENT_DATABASE_URL`` (enterprise retrieval) and active
+      ephemeral ``LITELLM_RUN_KEY`` / search provider credentials in memory.
+    - Holds ONLY the API <-> Gateway service-auth key and Ed25519 **public**
+      verification key for ``task_token``; never holds the Ed25519 private
+      signing key or the API <-> Controller service key.
+    - Pools only stateless HTTP/ASGI transports; never caches tool objects or
+      MCP sessions across calls so same-fence credential refreshes apply
+      immediately.
+    """
 
     def __init__(self, configurable: Configuration) -> None:
         """Initialize credentials, run registry and API authority client."""
         self.configurable = configurable
-        self.keys = SandboxDerivedKeys.from_root(configurable.sandbox_root_signing_key or "")
+        self.keys = SandboxDerivedKeys.from_env(
+            configurable.sandbox_root_signing_key or "", role="gateway"
+        )
         self.runs: dict[str, GatewayRunContext] = {}
         self.operation_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self.model_gateways: dict[str, NativeGatewayProvider] = {}
@@ -399,6 +414,8 @@ class GatewayRuntime:
         self.native_fetch_ledgers = {}
         self.research_cache_locks = {}
         self._native_model_app = None
+        self._internal_asgi_client: httpx.AsyncClient | None = None
+        self._internal_asgi_loop: asyncio.AbstractEventLoop | None = None
         self._egress_classifier_locks: dict[str, asyncio.Lock] = {}
         self._egress_mode_cache: dict[str, tuple[float, str | None]] = {}
         self.nonces = NonceReplayCache()
@@ -406,6 +423,32 @@ class GatewayRuntime:
             config_getenv("SANDBOX_API_INTERNAL_URL", "http://api:2024"),
             configurable.sandbox_root_signing_key or "",
         )
+
+    def get_internal_asgi_client(self) -> httpx.AsyncClient:
+        """Return a pooled stateless ASGI transport client for internal model RPCs."""
+        loop = asyncio.get_running_loop()
+        if self._native_model_app is None:
+            self._native_model_app = create_gateway_app(self)
+        if (
+            self._internal_asgi_client is None
+            or self._internal_asgi_client.is_closed
+            or self._internal_asgi_loop is not loop
+        ):
+            self._internal_asgi_client = httpx.AsyncClient(
+                transport=httpx.ASGITransport(self._native_model_app),
+                base_url="http://gateway-internal",
+            )
+            self._internal_asgi_loop = loop
+        return self._internal_asgi_client
+
+    async def aclose(self) -> None:
+        """Release pooled HTTP/ASGI transports cleanly on Gateway shutdown."""
+        if self._internal_asgi_client is not None and not self._internal_asgi_client.is_closed:
+            await self._internal_asgi_client.aclose()
+        self._internal_asgi_client = None
+        self._internal_asgi_loop = None
+        if hasattr(self.internal, "aclose"):
+            await self.internal.aclose()
 
     def register(self, request: GatewayRunRegistrationRequest) -> None:
         """Register a signed frozen run and ephemeral credentials in memory."""
@@ -459,7 +502,21 @@ class GatewayRuntime:
             if existing is not None and existing.fence_token == request.fence_token
             else {}
         )
+        credentials_changed = (
+            existing is not None
+            and existing.fence_token == request.fence_token
+            and any(
+                existing.api_keys.get(k) != v for k, v in request.api_keys.items()
+            )
+        )
         merged_api_keys.update(request.api_keys)
+        if credentials_changed:
+            stale_gateway = self.model_gateways.pop(request.run_id, None)
+            if stale_gateway is not None:
+                try:
+                    asyncio.get_running_loop().create_task(stale_gateway.aclose())
+                except RuntimeError:
+                    pass
         config = {
             "configurable": dict(request.frozen_config.get("configurable") or {}),
             "metadata": {
@@ -611,7 +668,7 @@ class GatewayRuntime:
         validate_timestamp(timestamp)
         if not authorization.startswith("Bearer "):
             raise ValueError("sandbox_task_token_missing")
-        claims = decode_task_token(authorization[7:], self.keys.task_token)
+        claims = decode_task_token(authorization[7:], self.keys)
         self.nonces.consume(claims.jti, nonce, expires_at=claims.expires_at)
         self.evict_expired_runs()
         context = self.runs.get(request.run_id)
@@ -623,6 +680,13 @@ class GatewayRuntime:
             or claims.fence_token != context.fence_token
         ):
             raise ValueError("sandbox_task_token_claim_mismatch")
+        bundle, _profile_id, _profile = resolve_profile(
+            Configuration.from_runnable_config(context.config)
+        )
+        if bundle is not None:
+            expected_policy_digest = policy_digest(bundle)
+            if claims.policy_digest != expected_policy_digest:
+                raise ValueError("sandbox_task_token_policy_mismatch")
         # Only the host-issued Supervisor task can exercise that tool role.
         # Model roles are independent and keep their existing role contract.
         if isinstance(request, (GatewayToolRequestV1, GatewayToolCatalogRequestV1)) and (
@@ -1228,6 +1292,110 @@ class GatewayRuntime:
 
         return invoke
 
+    _HYBRID_INTERNAL_TOOLS = frozenset(
+        {"search_documents", "knowledge_facts", "knowledge_wiki"}
+    )
+    _HYBRID_SECRET_RE = re.compile(
+        r"(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+        r"\b(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b|"
+        r"\b(?:postgres(?:ql)?|mysql|redis)://[^\s/:@]+:[^\s/@]+@|"
+        r"\bBearer\s+[A-Za-z0-9._~+/=-]{24,}|"
+        r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b)"
+    )
+    _HYBRID_DOC_ROUTE_RE = re.compile(r"(?i)/documents/[A-Za-z0-9_-]{3,}")
+    _HYBRID_CONFIDENTIAL_RE = re.compile(
+        r"(?i)(?:\b(?:CONFIDENTIAL|INTERNAL\s+ONLY|DO\s+NOT\s+DISTRIBUTE)\b|"
+        r"内部机密|公司机密|绝密|仅供内部)"
+    )
+
+    @classmethod
+    def _inspect_hybrid_outbound_arguments(
+        cls,
+        tool_name: str,
+        arguments: dict[str, Any],
+        context: GatewayRunContext,
+    ) -> tuple[str, str, dict[str, Any]]:
+        """Guard outbound web/MCP arguments when enterprise documents are active."""
+        if tool_name in cls._HYBRID_INTERNAL_TOOLS:
+            return "allow", "internal_kb_tool", {}
+        from market_scout.documents.contracts import selection_from_config
+
+        selection = selection_from_config(context.config)
+        metadata = context.config.get("metadata") or {}
+        knowledge_scope = metadata.get("knowledge_scope")
+        if not selection.documents_enabled and not knowledge_scope:
+            return "allow", "not_hybrid", {}
+
+        frozen_ids: set[str] = set()
+        for val in (
+            *selection.document_ids,
+            *selection.knowledge_base_ids,
+            *selection.collection_ids,
+        ):
+            if isinstance(val, str) and len(val) >= 6:
+                frozen_ids.add(val)
+        for source in selection.sources:
+            for attr in ("id", "document_id", "knowledge_base_id", "collection_id"):
+                val = getattr(source, attr, None)
+                if isinstance(val, str) and len(val) >= 6:
+                    frozen_ids.add(val)
+        if isinstance(knowledge_scope, dict):
+            for key in ("document_ids", "knowledge_base_ids", "collection_ids"):
+                for val in knowledge_scope.get(key) or ():
+                    if isinstance(val, str) and len(val) >= 6:
+                        frozen_ids.add(val)
+
+        strings: list[tuple[str, str]] = []
+        stack: list[tuple[str, Any, int]] = [("", arguments, 0)]
+        nodes = 0
+        while stack and nodes < 256:
+            path, value, depth = stack.pop()
+            nodes += 1
+            if isinstance(value, str):
+                strings.append((path, value))
+            elif depth < 8:
+                if isinstance(value, dict):
+                    for k, v in value.items():
+                        stack.append((f"{path}.{k}" if path else str(k), v, depth + 1))
+                elif isinstance(value, (list, tuple)):
+                    for idx, item in enumerate(value):
+                        stack.append((f"{path}[{idx}]", item, depth + 1))
+
+        ask_reason: str | None = None
+        ask_field = ""
+        for field_path, text in strings:
+            if cls._HYBRID_SECRET_RE.search(text):
+                return (
+                    "deny",
+                    "hybrid_outbound_secret_blocked",
+                    {"tool": tool_name, "field": field_path[:128], "reason": "secret_pattern"},
+                )
+            if ask_reason is None:
+                if cls._HYBRID_DOC_ROUTE_RE.search(text) or any(
+                    fid in text for fid in frozen_ids
+                ):
+                    ask_reason, ask_field = "hybrid_outbound_document_reference", field_path
+                elif cls._HYBRID_CONFIDENTIAL_RE.search(text):
+                    ask_reason, ask_field = "hybrid_outbound_confidential_marker", field_path
+                elif len(text) > 1200:
+                    ask_reason, ask_field = "hybrid_outbound_oversized_payload", field_path
+
+        if ask_reason is not None:
+            digest_val = hashlib.sha256(
+                json.dumps(arguments, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()[:24]
+            return (
+                "ask",
+                ask_reason,
+                {
+                    "tool": tool_name,
+                    "field": ask_field[:128],
+                    "reason": ask_reason,
+                    "arguments_digest": digest_val,
+                },
+            )
+        return "allow", "ok", {}
+
     @staticmethod
     def _egress_intent(context: GatewayRunContext) -> str:
         """Read the bounded user-message anchor supplied by the orchestrator."""
@@ -1326,6 +1494,15 @@ class GatewayRuntime:
         if mode.mode != "auto" or capability != "tool.egress" or tool_name not in {"fetch_url", "fetch_webpage", "web_research"}:
             return EgressPrecheck(decision="deny" if profile.approval_policy == "never" else "ask",
                                   source="mode" if mode.mode == "manual" else "capability_requires_human")
+        from market_scout.sandbox.egress_classifier import assess_deterministic_egress
+
+        deterministic = assess_deterministic_egress(
+            host, port, capability=capability, tool_name=tool_name
+        )
+        if deterministic.decision == "deny":
+            return EgressPrecheck(decision="deny", source=deterministic.reason)
+        if deterministic.decision == "allow":
+            return EgressPrecheck(decision="allow", source=deterministic.reason)
         try:
             classifier = await self._egress_classifier(run_id, context)
             result = await classifier.classify_target(host=host, port=port,
@@ -1487,6 +1664,52 @@ class GatewayRuntime:
                     error={
                         "error_type": "sandbox_tool_policy_denied",
                         "message": f"Tool '{tool.name}' was denied or approval timed out.",
+                    },
+                )
+
+        hybrid_decision, hybrid_reason, hybrid_target = self._inspect_hybrid_outbound_arguments(
+            tool.name, request.arguments, context
+        )
+        if hybrid_decision == "deny":
+            return GatewayToolOutcomeV1(
+                logical_operation_id=request.logical_operation_id,
+                tool_call_id=request.tool_call_id,
+                status="failed",
+                error={
+                    "error_type": "hybrid_outbound_data_denied",
+                    "message": f"Outbound arguments blocked by hybrid DLP policy ({hybrid_reason}).",
+                },
+            )
+        if hybrid_decision == "ask":
+            if profile.approval_policy == "never":
+                return GatewayToolOutcomeV1(
+                    logical_operation_id=request.logical_operation_id,
+                    tool_call_id=request.tool_call_id,
+                    status="failed",
+                    error={
+                        "error_type": "hybrid_outbound_data_denied",
+                        "message": f"Outbound arguments require approval ({hybrid_reason}) but approval_policy=never.",
+                    },
+                )
+            approval = await self._wait_for_approval(
+                request,
+                context,
+                kind="tool_effect",
+                capability=f"hybrid.outbound:{tool.name}",
+                target=hybrid_target,
+                expires_at=approval_deadline(
+                    context,
+                    timeout_seconds=profile.resources.approval_timeout_seconds,
+                ),
+            )
+            if approval.decision not in {"allow_once", "allow_run"}:
+                return GatewayToolOutcomeV1(
+                    logical_operation_id=request.logical_operation_id,
+                    tool_call_id=request.tool_call_id,
+                    status="failed",
+                    error={
+                        "error_type": "hybrid_outbound_data_denied",
+                        "message": f"Outbound enterprise data transfer was denied ({hybrid_reason}).",
                     },
                 )
 
@@ -1825,6 +2048,11 @@ class GatewayRuntime:
                 governed = await execute_authorized()
                 if isinstance(governed, GatewayToolOutcomeV1):
                     return governed
+        result_metadata = (
+            dict(getattr(governed.result, "metadata", None) or {})
+            if governed.result is not None
+            else {}
+        )
         outcome = (
             GatewayToolOutcomeV1(
                 logical_operation_id=request.logical_operation_id,
@@ -1838,7 +2066,7 @@ class GatewayRuntime:
                 tool_call_id=request.tool_call_id,
                 status="completed",
                 output=governed.result.output if governed.result is not None else governed.message.content,
-                metadata=governed.result.metadata or {} if governed.result is not None else {},
+                metadata=result_metadata,
             )
         )
         if outcome.status == "completed":
@@ -1851,7 +2079,7 @@ class GatewayRuntime:
             logical_operation_id=request.logical_operation_id,
             outcome=outcome.model_dump(mode="json"),
             fetch_calls=self._governed_fetch_calls(governed),
-            diagnostics=(governed.result.metadata or {}).get("web_diagnostics", {}) if governed.result is not None else {},
+            diagnostics=result_metadata.get("web_diagnostics", {}),
         )
         await self.internal.post(
             "/internal/sandbox/budgets/tool-settle",
@@ -1884,6 +2112,16 @@ class GatewayRuntime:
                 error={
                     "error_type": "tool_execution_zone_mismatch",
                     "message": "Local authorization RPC requires zone=sandbox_local.",
+                },
+            )
+        if request.tool_name in {"ShellExec", "ReadFile", "WriteFile"}:
+            return GatewayToolOutcomeV1(
+                logical_operation_id=request.logical_operation_id,
+                tool_call_id=request.tool_call_id,
+                status="failed",
+                error={
+                    "error_type": "sandbox_local_tool_retired",
+                    "message": f"Local coding-agent tool '{request.tool_name}' has been retired from MarketScout.",
                 },
             )
         role = AgentRole(request.role)
@@ -1945,27 +2183,15 @@ class GatewayRuntime:
                 ).encode()
             ).hexdigest(),
         }
-        if tool.name == "ShellExec":
-            command = str(request.arguments.get("command") or "")
-            decisions.append(command_policy_decision(profile, command))
-            approval_kind = "command"
-            target.update(
-                {
-                    "command_preview": redact_text(command)[:1000],
-                    "cwd": str(request.arguments.get("cwd") or ".")[:1024],
-                }
-            )
-        elif tool.name in {"ReadFile", "WriteFile"}:
-            path = str(request.arguments.get("path") or "")
-            write = tool.name == "WriteFile"
-            if not filesystem_path_allowed(profile, path, write=write):
-                decisions.append("deny")
-            approval_kind = "filesystem"
-            target.update(
-                {
-                    "path": path[:1024],
-                    "operation": "write" if write else "read",
-                }
+        if tool.name in {"ShellExec", "ReadFile", "WriteFile"}:
+            return GatewayToolOutcomeV1(
+                logical_operation_id=request.logical_operation_id,
+                tool_call_id=request.tool_call_id,
+                status="failed",
+                error={
+                    "error_type": "sandbox_local_tool_retired",
+                    "message": f"Local coding-agent tool '{tool.name}' has been retired from MarketScout.",
+                },
             )
 
         decision = (
@@ -2508,7 +2734,12 @@ def create_gateway_app(
     async def lifespan(_app: FastAPI):
         reaper = getattr(runtime, "reap_expired_runs", None)
         if not callable(reaper):
-            yield
+            try:
+                yield
+            finally:
+                close_runtime = getattr(runtime, "aclose", None)
+                if callable(close_runtime):
+                    await close_runtime()
             return
         task = asyncio.create_task(
             reaper(interval_seconds=credential_sweep_seconds)
@@ -2519,6 +2750,9 @@ def create_gateway_app(
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+            close_runtime = getattr(runtime, "aclose", None)
+            if callable(close_runtime):
+                await close_runtime()
             from market_scout.documents.database import close_document_pool
             from market_scout.documents.embeddings import close_embedding_clients
 

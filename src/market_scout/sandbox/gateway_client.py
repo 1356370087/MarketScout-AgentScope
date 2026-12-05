@@ -92,7 +92,32 @@ class SandboxGatewayControlClient:
     def __init__(self, configurable: Configuration) -> None:
         """Initialize the trusted Gateway control client."""
         self.configurable = configurable
-        self.keys = SandboxDerivedKeys.from_root(configurable.sandbox_root_signing_key or "")
+        self.keys = SandboxDerivedKeys.from_env(
+            configurable.sandbox_root_signing_key or "", role="api"
+        )
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    def _http_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if (
+            self._client is None
+            or self._client.is_closed
+            or self._client_loop is not loop
+        ):
+            self._client = httpx.AsyncClient(
+                base_url=self.configurable.sandbox_gateway_url,
+                timeout=30.0,
+                limits=httpx.Limits(max_connections=50, max_keepalive_connections=10),
+            )
+            self._client_loop = loop
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
+        self._client_loop = None
 
     async def register_run(
         self,
@@ -122,53 +147,46 @@ class SandboxGatewayControlClient:
         request.service_signature = sign_payload(
             request.signed_payload(), self.keys.service_auth
         )
-        async with httpx.AsyncClient(
-            base_url=self.configurable.sandbox_gateway_url,
-            timeout=30,
-        ) as client:
-            response = await client.post(
-                "/internal/v1/runs/register",
-                content=request.model_dump_json(),
-                headers={"Content-Type": "application/json"},
-            )
-            response.raise_for_status()
+        response = await self._http_client().post(
+            "/internal/v1/runs/register",
+            content=request.model_dump_json(),
+            headers={"Content-Type": "application/json"},
+        )
+        response.raise_for_status()
 
     async def unregister_run(self, *, run_id: str, fence_token: int) -> None:
         """Erase credentials with fresh-nonce retries for transient failures."""
         last_error: Exception | None = None
-        async with httpx.AsyncClient(
-            base_url=self.configurable.sandbox_gateway_url,
-            timeout=30,
-        ) as client:
-            for attempt in range(GATEWAY_UNREGISTER_MAX_ATTEMPTS):
-                request = GatewayRunUnregisterRequest(
-                    run_id=run_id,
-                    fence_token=fence_token,
-                    service_timestamp=time.time(),
-                    service_nonce=secrets.token_urlsafe(24),
-                    service_signature="pending",
+        client = self._http_client()
+        for attempt in range(GATEWAY_UNREGISTER_MAX_ATTEMPTS):
+            request = GatewayRunUnregisterRequest(
+                run_id=run_id,
+                fence_token=fence_token,
+                service_timestamp=time.time(),
+                service_nonce=secrets.token_urlsafe(24),
+                service_signature="pending",
+            )
+            request.service_signature = sign_payload(
+                request.signed_payload(), self.keys.service_auth
+            )
+            try:
+                response = await client.post(
+                    "/internal/v1/runs/unregister",
+                    content=request.model_dump_json(),
+                    headers={"Content-Type": "application/json"},
                 )
-                request.service_signature = sign_payload(
-                    request.signed_payload(), self.keys.service_auth
+                response.raise_for_status()
+                return
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code < 500:
+                    raise
+                last_error = exc
+            except httpx.RequestError as exc:
+                last_error = exc
+            if attempt + 1 < GATEWAY_UNREGISTER_MAX_ATTEMPTS:
+                await asyncio.sleep(
+                    GATEWAY_UNREGISTER_RETRY_BASE_SECONDS * (2**attempt)
                 )
-                try:
-                    response = await client.post(
-                        "/internal/v1/runs/unregister",
-                        content=request.model_dump_json(),
-                        headers={"Content-Type": "application/json"},
-                    )
-                    response.raise_for_status()
-                    return
-                except httpx.HTTPStatusError as exc:
-                    if exc.response.status_code < 500:
-                        raise
-                    last_error = exc
-                except httpx.RequestError as exc:
-                    last_error = exc
-                if attempt + 1 < GATEWAY_UNREGISTER_MAX_ATTEMPTS:
-                    await asyncio.sleep(
-                        GATEWAY_UNREGISTER_RETRY_BASE_SECONDS * (2**attempt)
-                    )
         if last_error is not None:
             raise last_error
         raise RuntimeError("sandbox_gateway_unregister_failed")

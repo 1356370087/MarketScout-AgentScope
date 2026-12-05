@@ -69,60 +69,7 @@ max_files = 10000
 stop_grace_seconds = 5
 
 [profiles.research-gateway-only.runtime]
-# Replace this placeholder with the digest produced by the sandbox image build.
-worker_image_digest = "sha256:55eae8a0f04d872047c9ef0b9137577dd55491846ce5f372f510904ee79520eb"
-read_only_rootfs = true
-uid = 65532
-gid = 65532
-retention = "remove"
-
-[profiles.developer-workspace]
-provider = "bubblewrap"
-approval_policy = "on_request"
-
-[profiles.developer-workspace.filesystem]
-read_roots = ["/workspace/input", "/workspace"]
-write_roots = ["/workspace"]
-deny_read = ["~/.ssh", "~/.aws", "~/.config/gcloud"]
-deny_write = ["/bin", "/sbin", "/usr", "/etc"]
-
-[profiles.developer-workspace.network]
-mode = "allowlist"
-allow_domains = []
-deny_domains = []
-allow_ports = [80, 443]
-# Shell 的 HTTPS 代理需要显式加入 CONNECT；这会授权透明 TCP/TLS 隧道，无法保证仅使用 GET/HEAD/OPTIONS。
-allow_http_methods = ["GET", "HEAD", "OPTIONS"]
-allow_private_destinations = false
-unknown_target = "auto"
-
-[profiles.developer-workspace.commands]
-enabled = true
-allow = []
-ask = ["*"]
-deny = []
-
-[profiles.developer-workspace.tools]
-allow_effects = ["read_only"]
-ask_effects = ["sensitive_read", "external_write", "local_write"]
-deny_effects = ["destructive"]
-deny_tools = []
-
-[profiles.developer-workspace.resources]
-memory_bytes = 1073741824
-cpu_cores = 1.0
-pids = 256
-timeout_seconds = 900
-approval_timeout_seconds = 900
-output_bytes = 67108864
-log_bytes = 16777216
-artifact_bytes = 268435456
-tmp_bytes = 268435456
-max_files = 10000
-stop_grace_seconds = 5
-
-[profiles.developer-workspace.runtime]
-worker_image_digest = "sha256:55eae8a0f04d872047c9ef0b9137577dd55491846ce5f372f510904ee79520eb"
+# 团队研究容器镜像通过环境变量 AS_TEAM_WORKER_IMAGE 配置，旧版通用 Shell Worker 镜像已退役。
 read_only_rootfs = true
 uid = 65532
 gid = 65532

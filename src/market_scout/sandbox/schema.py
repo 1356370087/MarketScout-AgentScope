@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from market_scout.platform.runtime import getenv as config_getenv, environment as config_environment
 import tomllib
 from fnmatch import fnmatchcase
@@ -132,7 +133,7 @@ class RuntimePolicy(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    worker_image_digest: str
+    worker_image_digest: str | None = None
     browser_gateway_image_digest: str | None = None
     read_only_rootfs: bool = True
     uid: int = Field(default=65_532, ge=1)
@@ -142,8 +143,10 @@ class RuntimePolicy(BaseModel):
 
     @model_validator(mode="after")
     def require_immutable_image(self) -> RuntimePolicy:
-        """Require an immutable Docker image reference."""
-        if "@sha256:" not in self.worker_image_digest and not self.worker_image_digest.startswith("sha256:"):
+        """Require an immutable Docker image reference whenever configured."""
+        if self.worker_image_digest is not None and not re.fullmatch(
+            r"(?:.+@)?sha256:[0-9a-f]{64}", self.worker_image_digest
+        ):
             raise ValueError("sandbox worker_image_digest must use an immutable sha256 reference")
         return self
 

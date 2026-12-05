@@ -50,6 +50,10 @@ class CapabilityTokenIssuer:
         return cls(SandboxDerivedKeys.from_root(root_key))
 
     @classmethod
+    def from_env(cls, fallback_root: str = "") -> CapabilityTokenIssuer:
+        return cls(SandboxDerivedKeys.from_env(fallback_root, role="api"))
+
+    @classmethod
     def for_controller(cls, controller: Any) -> CapabilityTokenIssuer:
         """从控制器客户端复用同一组派生密钥（同一信任域）。"""
         return cls(controller.keys)
@@ -63,9 +67,11 @@ class CapabilityTokenIssuer:
         profile_id: str,
         policy_digest: str,
         ttl_seconds: float,
+        audience: str = "sandbox-gateway",
     ) -> tuple[str, TaskTokenClaimsV1]:
         now = time.time()
         claims = TaskTokenClaimsV1(
+            aud=audience,
             run_id=run_id,
             task_id=task_id,
             fence_token=fence_token,
@@ -75,11 +81,87 @@ class CapabilityTokenIssuer:
             expires_at=now + ttl_seconds,
             jti=uuid.uuid4().hex,
         )
-        return encode_task_token(claims, self.keys.task_token), claims
+        return encode_task_token(claims, self.keys), claims
 
-    def verify(self, token: str) -> TaskTokenClaimsV1:
-        """验签并检查过期；失败抛出底层校验错误。"""
-        return decode_task_token(token, self.keys.task_token)
+    def verify(
+        self,
+        token: str,
+        *,
+        expected_audience: str | None = "sandbox-gateway",
+    ) -> TaskTokenClaimsV1:
+        """验签并检查过期与受众；失败抛出底层校验错误。"""
+        return decode_task_token(token, self.keys, expected_audience=expected_audience)
+
+
+class RemoteTaskTokenClient:
+    """团队 Worker 向 API 申请/续期短生命周期 Ed25519 任务令牌的客户端。"""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        worker_auth_key: bytes,
+        transport: Any = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.worker_auth_key = worker_auth_key
+        self._transport = transport
+        self._client: Any = None
+
+    def _http_client(self) -> Any:
+        import httpx
+
+        if self._client is None or self._client.is_closed:
+            kwargs: dict[str, Any] = {
+                "base_url": self.base_url,
+                "timeout": 30.0,
+                "limits": httpx.Limits(max_connections=20, max_keepalive_connections=5),
+            }
+            if self._transport is not None:
+                kwargs["transport"] = self._transport
+            self._client = httpx.AsyncClient(**kwargs)
+        return self._client
+
+    async def issue(
+        self,
+        *,
+        run_id: str,
+        task_id: str,
+        fence_token: int,
+        member_id: str | None = None,
+        ttl_seconds: float = 300.0,
+    ) -> tuple[str, float]:
+        import secrets
+
+        from market_scout.sandbox.crypto import sign_payload
+        from market_scout.sandbox.internal_api import TaskTokenIssueRequest
+
+        request = TaskTokenIssueRequest(
+            run_id=run_id,
+            task_id=task_id,
+            member_id=member_id,
+            fence_token=fence_token,
+            ttl_seconds=ttl_seconds,
+            service_timestamp=time.time(),
+            service_nonce=secrets.token_urlsafe(24),
+            service_signature="pending",
+        )
+        request.service_signature = sign_payload(
+            request.signed_payload(), self.worker_auth_key
+        )
+        response = await self._http_client().post(
+            "/internal/sandbox/tokens/issue",
+            content=request.model_dump_json(),
+            headers={"Content-Type": "application/json"},
+        )
+        response.raise_for_status()
+        payload = response.json()
+        return str(payload["task_token"]), float(payload["expires_at"])
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
 
 
 class EgressModeBridge:

@@ -106,6 +106,13 @@ services:
       SANDBOX_EGRESS_ALLOW_DOMAINS: ${SANDBOX_EGRESS_ALLOW_DOMAINS:-}
       SANDBOX_CONTROLLER_SOCKET: /run/marketscout/sandbox-controller.sock
       SANDBOX_GATEWAY_URL: http://sandbox-gateway:8081
+      # 分域签名密钥：API 持有全部控制面密钥及 Ed25519 私钥，各子服务仅分发最小权限子集。
+      SANDBOX_CONTROLLER_SERVICE_KEY: ${SANDBOX_CONTROLLER_SERVICE_KEY:-}
+      SANDBOX_GATEWAY_SERVICE_KEY: ${SANDBOX_GATEWAY_SERVICE_KEY:-}
+      SANDBOX_WORKER_TOKEN_AUTH_KEY: ${SANDBOX_WORKER_TOKEN_AUTH_KEY:-}
+      SANDBOX_TASK_TOKEN_PRIVATE_KEY: ${SANDBOX_TASK_TOKEN_PRIVATE_KEY:-}
+      SANDBOX_TASK_TOKEN_PUBLIC_KEY: ${SANDBOX_TASK_TOKEN_PUBLIC_KEY:-}
+      # 兼容旧配置的单根密钥回退；生产建议改用上方分域密钥并留空此项。
       SANDBOX_ROOT_SIGNING_KEY: ${SANDBOX_ROOT_SIGNING_KEY:-}
       MODEL_BACKEND: ${MODEL_BACKEND:-litellm}
       LITELLM_BASE_URL: http://litellm-proxy:4000/v1
@@ -343,7 +350,12 @@ services:
       SANDBOX_EGRESS_ALLOW_DOMAINS: ${SANDBOX_EGRESS_ALLOW_DOMAINS:-}
       SANDBOX_CONTROLLER_SOCKET: /run/marketscout/sandbox-controller.sock
       SANDBOX_GATEWAY_CONTAINER: ${COMPOSE_PROJECT_NAME:-marketscout}-sandbox-gateway
+      # Controller 仅接收 API<->Controller 服务认证密钥，不持有 Gateway 密钥或任务令牌私钥。
+      SANDBOX_CONTROLLER_SERVICE_KEY: ${SANDBOX_CONTROLLER_SERVICE_KEY:-}
       SANDBOX_ROOT_SIGNING_KEY: ${SANDBOX_ROOT_SIGNING_KEY:-}
+      SANDBOX_CONTROLLER_SOCKET_GID: ${SANDBOX_CONTROLLER_SOCKET_GID:-10001}
+      AS_TEAM_WORKER_USER: ${AS_TEAM_WORKER_USER:-10001:10001}
+      AS_TEAM_WORKER_SECCOMP_PROFILE: ${AS_TEAM_WORKER_SECCOMP_PROFILE:-}
     network_mode: none
     depends_on:
       sandbox-gateway:
@@ -376,6 +388,9 @@ services:
       SANDBOX_GATEWAY_PORT: "8081"
       SANDBOX_GATEWAY_PROXY_PORT: "8080"
       SANDBOX_API_INTERNAL_URL: http://api:2024
+      # Gateway 仅接收 API<->Gateway 密钥和 Ed25519 公钥，无法签发任务令牌或调用 Controller。
+      SANDBOX_GATEWAY_SERVICE_KEY: ${SANDBOX_GATEWAY_SERVICE_KEY:-}
+      SANDBOX_TASK_TOKEN_PUBLIC_KEY: ${SANDBOX_TASK_TOKEN_PUBLIC_KEY:-}
       SANDBOX_ROOT_SIGNING_KEY: ${SANDBOX_ROOT_SIGNING_KEY:-}
       SANDBOX_GATEWAY_PHYSICAL_PROCESS: "true"
       SANDBOX_GATEWAY_FAKE_PROVIDER: ${SANDBOX_GATEWAY_FAKE_PROVIDER:-false}
@@ -405,14 +420,6 @@ services:
     restart: unless-stopped
     volumes:
       - platform-config:/data/platform-config:ro
-
-  sandbox-worker-image:
-    profiles: ["sandbox-build"]
-    image: marketscout-sandbox-worker:local
-    build:
-      context: .
-      dockerfile: Dockerfile.sandbox-worker
-    command: ["python", "-c", "raise SystemExit('build-only image')"]
 
   # 可选：启用高级记忆后，取消注释以每天执行一次维护。
   # memory-maintenance:

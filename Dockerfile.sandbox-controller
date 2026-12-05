@@ -6,6 +6,8 @@ RUN pip install --no-cache-dir uv
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked uv sync --frozen --no-dev
+# 创建与 API 镜像一致的系统组，使 UDS 套接字仅开放给 0660 组内访问而无需 0000 umask。
+RUN groupadd --system --gid 10001 marketscout
 COPY config ./config
-ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 SANDBOX_CONTROLLER_SOCKET_GID=10001
 ENTRYPOINT ["python", "-m", "market_scout.platform.component_runner", "--component", "sandbox-controller"]

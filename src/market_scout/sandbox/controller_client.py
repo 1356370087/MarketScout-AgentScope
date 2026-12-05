@@ -35,7 +35,9 @@ class SandboxControllerClient:
         """Initialize a UDS transport and derived service keys."""
         self.configurable = configurable
         self.bundle = bundle
-        self.keys = SandboxDerivedKeys.from_root(configurable.sandbox_root_signing_key or "")
+        self.keys = SandboxDerivedKeys.from_env(
+            configurable.sandbox_root_signing_key or "", role="api"
+        )
 
     async def _post(
         self,
@@ -67,7 +69,7 @@ class SandboxControllerClient:
             service_signature="pending",
         )
         request.service_signature = sign_payload(
-            request.signed_payload(), self.keys.service_auth
+            request.signed_payload(), self.keys.controller_service_auth
         )
         return request
 
@@ -96,7 +98,7 @@ class SandboxControllerClient:
             service_signature="pending",
         )
         request.service_signature = sign_payload(
-            request.signed_payload(), self.keys.service_auth
+            request.signed_payload(), self.keys.controller_service_auth
         )
         response = await self._post("/v1/tasks/create", request)
         return ControllerCreateResponse.model_validate(response)
@@ -154,7 +156,7 @@ class SandboxControllerClient:
             service_signature="pending",
         )
         request.service_signature = sign_payload(
-            request.signed_payload(), self.keys.service_auth
+            request.signed_payload(), self.keys.controller_service_auth
         )
         await self._post("/v1/tasks/stop", request)
 
@@ -171,7 +173,7 @@ class SandboxControllerClient:
             service_signature="pending",
         )
         request.service_signature = sign_payload(
-            request.signed_payload(), self.keys.service_auth
+            request.signed_payload(), self.keys.controller_service_auth
         )
         response = await self._post("/v1/tasks/reconcile", request)
         return [str(value) for value in response.get("stopped_container_ids", [])]

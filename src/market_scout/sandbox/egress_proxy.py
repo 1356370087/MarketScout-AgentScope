@@ -98,7 +98,7 @@ class GatewayEgressProxy:
         operation_id: str,
     ) -> tuple[bool, str | None, bool]:
         validate_timestamp(timestamp)
-        claims = decode_task_token(task_token, self.runtime.keys.task_token)
+        claims = decode_task_token(task_token, self.runtime.keys)
         self.runtime.nonces.consume(claims.jti, nonce, expires_at=claims.expires_at)
         context = self.runtime.runs.get(claims.run_id)
         if context is None or context.fence_token != claims.fence_token:
@@ -266,7 +266,7 @@ class GatewayEgressProxy:
                     path += "?" + parsed.query
             host = self._normalize_host(host)
             unverified_claims = decode_task_token(
-                authorization[7:], self.runtime.keys.task_token
+                authorization[7:], self.runtime.keys, expected_audience="sandbox-gateway"
             )
             candidate_slot = (unverified_claims.run_id, unverified_claims.task_id)
             if self._active_per_task.get(candidate_slot, 0) >= self.max_concurrent_per_task:

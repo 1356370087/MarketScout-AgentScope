@@ -15,7 +15,6 @@ APPLICATION_IMAGES = (
     "Dockerfile.document-worker",
     "Dockerfile.sandbox-controller",
     "Dockerfile.sandbox-gateway",
-    "Dockerfile.sandbox-worker",
 )
 LEGACY_ENGINES = {
     "market_scout.agents.query_engine",

@@ -26,6 +26,7 @@ class TaskTokenClaimsV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     version: Literal[1] = 1
+    aud: str = "sandbox-gateway"
     run_id: str
     task_id: str
     fence_token: int = Field(ge=1)

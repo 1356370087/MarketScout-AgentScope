@@ -60,14 +60,11 @@ def _host_local_zones() -> frozenset[ToolExecutionZone]:
 
 async def _host_tools_for(role, config, *, models=None):
     from market_scout.knowledge.research_assets import research_asset_tools
-    from market_scout.tools.read_file import read_file
     from market_scout.tools.search_documents.definition import (
         make_search_documents,
     )
-    from market_scout.tools.shell_exec import shell_exec
-    from market_scout.tools.write_file import write_file
 
-    tools = [make_search_documents(models), *research_asset_tools(), read_file, write_file, shell_exec]
+    tools = [make_search_documents(models), *research_asset_tools()]
     return [tool for tool in tools if tool.is_enabled(config)]
 
 

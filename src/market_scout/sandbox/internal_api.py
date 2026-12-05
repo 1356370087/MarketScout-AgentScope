@@ -258,6 +258,16 @@ class EgressHealthRequest(EgressModeGetRequest):
     state: dict[str, Any]
 
 
+class TaskTokenIssueRequest(ServiceRequest):
+    """Request a short-lived Ed25519 task capability token from API."""
+
+    run_id: str
+    task_id: str = Field(min_length=1, max_length=256)
+    member_id: str | None = Field(default=None, max_length=128)
+    fence_token: int = Field(ge=1)
+    ttl_seconds: float | None = Field(default=None, gt=0, le=3600)
+
+
 class TaskActivityPublishRequest(ServiceRequest):
     """Append one task activity event from the sandbox Gateway.
 
@@ -508,7 +518,7 @@ def build_internal_sandbox_router(
         root = context.configurable.sandbox_root_signing_key
         if not root:
             raise ValueError("sandbox_unavailable:root_signing_key")
-        keys = SandboxDerivedKeys.from_root(root)
+        keys = SandboxDerivedKeys.from_env(root or "", role="api")
         if not verify_payload(request.signed_payload(), request.service_signature, keys.service_auth):
             raise ValueError("sandbox_service_auth_invalid")
         replay.consume(
@@ -1040,16 +1050,54 @@ def build_internal_sandbox_router(
         )
         return {"published": event is not None}
 
+    @router.post("/tokens/issue")
+    async def issue_task_token(request: TaskTokenIssueRequest) -> dict[str, Any]:
+        from market_scout.agentscope_runtime.gateway_ledger import issue_worker_task_token
+
+        ledger = await native_ledger(request.run_id) if native_ledger is not None else None
+        if ledger is None:
+            raise HTTPException(404, "run_not_active")
+        return await issue_worker_task_token(
+            request,
+            ledger,
+            native_root_key() if native_root_key else None,
+            replay,
+        )
+
     return router
 
 
 class SandboxInternalClient:
-    """Gateway-side authenticated client for the API authority."""
+    """Gateway-side authenticated client for the API authority with stateless HTTP pooling."""
 
     def __init__(self, base_url: str, root_key: str) -> None:
         """Initialize an authenticated client for one API internal origin."""
         self.base_url = base_url.rstrip("/")
-        self.keys = SandboxDerivedKeys.from_root(root_key)
+        self.keys = SandboxDerivedKeys.from_env(root_key, role="gateway")
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    def _http_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if (
+            self._client is None
+            or self._client.is_closed
+            or self._client_loop is not loop
+        ):
+            self._client = httpx.AsyncClient(
+                base_url=self.base_url,
+                timeout=60.0,
+                limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+            )
+            self._client_loop = loop
+        return self._client
+
+    async def aclose(self) -> None:
+        """Close the pooled HTTP transport cleanly."""
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
+        self._client_loop = None
 
     def signed(self, model_type, **values):
         """Construct and sign one service request with a fresh nonce."""
@@ -1066,20 +1114,18 @@ class SandboxInternalClient:
 
     async def post(self, path: str, request: ServiceRequest) -> dict[str, Any]:
         """POST one signed request and return its JSON object."""
-        async with httpx.AsyncClient(base_url=self.base_url, timeout=60) as client:
-            response = await client.post(
-                path,
-                content=request.model_dump_json(),
-                headers={"Content-Type": "application/json"},
-            )
-            response.raise_for_status()
-            return response.json()
+        response = await self._http_client().post(
+            path,
+            content=request.model_dump_json(),
+            headers={"Content-Type": "application/json"},
+        )
+        response.raise_for_status()
+        return response.json()
 
     async def get(self, path: str) -> dict[str, Any] | None:
         """GET a non-mutating internal resource, returning None for 404."""
-        async with httpx.AsyncClient(base_url=self.base_url, timeout=30) as client:
-            response = await client.get(path)
-            if response.status_code == 404:
-                return None
-            response.raise_for_status()
-            return response.json()
+        response = await self._http_client().get(path, timeout=30.0)
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json()

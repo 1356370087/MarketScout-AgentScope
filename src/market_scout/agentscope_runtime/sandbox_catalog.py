@@ -55,12 +55,9 @@ def native_tools_scope(method):
         )
         from market_scout.security.network import validate_http_url_syntax
         from market_scout.tools.governance import AgentRole
-        from market_scout.tools.read_file import read_file
         from market_scout.tools.search_documents.definition import (
             make_search_documents,
         )
-        from market_scout.tools.shell_exec import shell_exec
-        from market_scout.tools.write_file import write_file
 
         config = {
             **context.config,
@@ -131,12 +128,22 @@ def native_tools_scope(method):
         run = RunConfig.compile(context.frozen_config or config)
         factory = ModelFactory(run, scope="run", owner=request.run_id, bindings={})
         tools = []
-        if runtime._native_model_app is None:
-            runtime._native_model_app = create_gateway_app(runtime)
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(runtime._native_model_app),
-            base_url="http://gateway-internal",
-        ) as client:
+        # 仅复用无状态内部 ASGI 传输层，绝不跨调用缓存捕获任务授权/凭据的工具实例或 MCP 会话。
+        client = (
+            runtime.get_internal_asgi_client()
+            if hasattr(runtime, "get_internal_asgi_client")
+            else None
+        )
+        async with AsyncExitStack() as transport_stack:
+            if client is None:
+                if runtime._native_model_app is None:
+                    runtime._native_model_app = create_gateway_app(runtime)
+                client = await transport_stack.enter_async_context(
+                    httpx.AsyncClient(
+                        transport=httpx.ASGITransport(runtime._native_model_app),
+                        base_url="http://gateway-internal",
+                    )
+                )
 
             class ToolModels:
                 def policy_middleware(self, role):
@@ -183,9 +190,6 @@ def native_tools_scope(method):
                                            ledger=ledger, browser_tools=browser_tools),
                     make_search_documents(models),
                     *research_asset_tools(),
-                    read_file,
-                    write_file,
-                    shell_exec,
                 ]
                 discovery_token = egress_authorizer.set(authorize_discovery)
                 try:
