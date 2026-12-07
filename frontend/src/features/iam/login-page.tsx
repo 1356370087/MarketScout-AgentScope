@@ -23,7 +23,7 @@ export default function LoginPage() {
       let destination = user.status === "pending_approval" ? "/pending" : "/research/new";
       if (user.permissions.includes("platform.config.publish")) {
         const platform = await platformApi.status();
-        if (!platform.active_revision) destination = "/admin/configurations";
+        if (platform.managed_configuration !== false && !platform.active_revision) destination = "/admin/configurations";
       }
       router.replace(destination);
       router.refresh();

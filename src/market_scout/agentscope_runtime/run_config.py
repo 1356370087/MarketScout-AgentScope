@@ -16,6 +16,13 @@ from market_scout.configuration import (
     run_config_fingerprint,
 )
 
+from .contract_policy import (
+    ContractCapabilities,
+    SUPPORTED_NATIVE_SCHEMA_VERSIONS,
+    contract_capabilities,
+    validate_restore_overrides,
+)
+
 FIELD_MAP = json.loads(
     Path(__file__).with_name("config_fields.json").read_text(encoding="utf-8")
 )
@@ -116,6 +123,12 @@ class RunConfig:
         """仅供旧 HTTP/冻结契约边界使用，不携带 apiKeys/身份/回调。"""
         return json.loads(self._contract_json)
 
+    def capabilities(self) -> ContractCapabilities:
+        """返回当前冻结契约版本对应的集中能力开关。"""
+        return contract_capabilities(
+            self.compatibility_projection(), default_version=RUN_CONFIG_SCHEMA_VERSION
+        )
+
     @classmethod
     def restore(
         cls, snapshot: dict[str, Any], *, overrides: dict[str, Any] | None = None
@@ -126,37 +139,23 @@ class RunConfig:
         ):
             raise ValueError("unsupported native run configuration schema")
         contract = snapshot["contract"]
-        if (
-            contract.get("metadata", {}).get("run_config_schema_version")
-            not in {13, 14, 15, 16, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, RUN_CONFIG_SCHEMA_VERSION}
-        ):
+        version = contract.get("metadata", {}).get("run_config_schema_version")
+        if version not in SUPPORTED_NATIVE_SCHEMA_VERSIONS:
             raise ValueError("unsupported native frozen contract version")
         if not contract["metadata"].get("run_config_fingerprint"):
             raise ValueError("missing native frozen fingerprint")
         if contract["metadata"].get("runtime_config_frozen") is not True:
             raise ValueError("native configuration must be frozen")
-        if contract["metadata"]["run_config_schema_version"] >= 31:
+        caps = contract_capabilities(version)
+        if caps.context_policy_manifest:
             from .context_policy import policy_manifest
+
             if contract["metadata"].get("context_policy") != policy_manifest(
-                contract["configurable"]["context_compression_strategy"], contract["metadata"]["run_config_schema_version"]
+                contract["configurable"]["context_compression_strategy"],
+                caps.schema_version,
             ):
                 raise ValueError("unsupported frozen context policy")
-        for key, value in (overrides or {}).items():
-            if (contract["metadata"]["run_config_schema_version"] < 31
-                    and key == "context_compression_strategy" and value != "rolling_v1"):
-                raise ValueError(f"frozen configuration conflict: {key}")
-            if (contract["metadata"]["run_config_schema_version"] < 22
-                    and key == "research_execution_strategy" and value != "delegated"):
-                raise ValueError(f"frozen configuration conflict: {key}")
-            if contract["metadata"]["run_config_schema_version"] == 13 and key in {
-                "async_research_mode", "team_execution_mode"
-            } and value != {"async_research_mode": "collaborator", "team_execution_mode": "direct"}[key]:
-                raise ValueError(f"frozen configuration conflict: {key}")
-            if (
-                key in contract["configurable"]
-                and value != contract["configurable"][key]
-            ):
-                raise ValueError(f"frozen configuration conflict: {key}")
+        validate_restore_overrides(caps.schema_version, contract, overrides)
         return cls.compile(
             {
                 "configurable": {"async_research_mode": "collaborator", "team_execution_mode": "direct", **(overrides or {}), **contract["configurable"]},

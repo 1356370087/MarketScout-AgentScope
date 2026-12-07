@@ -3,9 +3,11 @@
 import json
 from agentscope.message import SystemMsg, UserMsg
 
+from market_scout.agentscope_runtime.contract_policy import contract_capabilities
 from market_scout.configuration import QUALITY_POLICY_VERSION, Configuration
 from market_scout.evidence import source_scoped_evidence_records
 from market_scout.quality.gate import (
+    QualityInputBudgetExceeded,
     QualityProtocolError,
     evaluate_subagent_handoff,
     evaluate_tool_results,
@@ -29,7 +31,33 @@ def skipped_handoff_assessment():
 
 def quality_enforced(config):
     """v23 restores admission; historical runs keep their delivery semantics."""
-    return config.get("metadata", {}).get("run_config_schema_version", 22) >= 23
+    return contract_capabilities(config, default_version=22).quality_enforced
+
+
+def _detect_batch_conflict_signals(rows, scoped_evidence) -> list[str]:
+    """Return explicit conflict signals that require semantic tool-batch adjudication."""
+    signals: list[str] = []
+    conflict_groups: dict[str, int] = {}
+    for record in scoped_evidence or ():
+        if not isinstance(record, dict):
+            continue
+        group = str(record.get("conflict_group") or "").strip()
+        if group:
+            conflict_groups[group] = conflict_groups.get(group, 0) + 1
+        if record.get("conflicts") or record.get("contradicts"):
+            signals.append(f"evidence_conflict:{record.get('evidence_id') or 'unknown'}")
+        status = str(record.get("conflict_status") or "").strip().lower()
+        if status in {"conflict", "contradicted", "unresolved"}:
+            signals.append(f"conflict_status:{status}")
+    for group, count in sorted(conflict_groups.items()):
+        if count >= 2:
+            signals.append(f"conflict_group:{group}")
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        if row.get("conflicts") or row.get("unresolved_conflicts"):
+            signals.append(f"row_conflict:{row.get('name') or 'tool'}")
+    return list(dict.fromkeys(signals))
 
 
 async def assess_handoff(
@@ -104,7 +132,7 @@ class NativeResearchQuality:
         from market_scout.agentscope_runtime.runtime_limits import structured_attempt_budget
 
         cache = getattr(getattr(self.models, "recovery", None), "research_cache", None)
-        if cache is not None and config.get("metadata", {}).get("run_config_schema_version", 0) >= 30:
+        if cache is not None and contract_capabilities(config, default_version=0).source_read_receipts:
             from .execution_receipts import submitted_read_receipts
             submitted = payload.get("cumulative_evidence") or payload.get("evidence_registry") or []
             reads = submitted_read_receipts(submitted, await cache.progress()) if submitted else []
@@ -159,7 +187,7 @@ class NativeResearchQuality:
         if payload.get("task_scope"):
             from market_scout.quality.task_scope import SCOPE_RULES
             system_prompt += "\n" + SCOPE_RULES
-        modern = config.get("metadata", {}).get("run_config_schema_version", 18) >= 18
+        modern = contract_capabilities(config, default_version=18).modern_contract
         messages = [SystemMsg("quality_rules", system_prompt + ("\n" + CONTEXT_RULES if modern else "")
                              + ("\n" + SCOPE_CONTEXT_RULES if payload.get("coverage_contract", {}).get("scope_context") else "")),
                     UserMsg("research_evidence", research_context_xml(payload.get("coverage_contract"), payload=payload)
@@ -259,11 +287,13 @@ class NativeResearchQuality:
                 "deterministic_checks": checks, "evaluator_error": None,
                 "gaps": [{"requirement_id": rid, "kind": "factual", "reason": "no_eligible_evidence",
                           "checked_evidence_ids": [], "next_query": "读取已选资料并提取证据"} for rid in assignment.requirement_ids]}
-        if config.get("metadata", {}).get("run_config_schema_version", 18) >= 22:
+        caps = contract_capabilities(config, default_version=18)
+        scoped_evidence = source_scoped_evidence_records(evidence, contract)
+        checks = None
+        if caps.traceable_source_floor:
             from market_scout.evidence import required_source_count
             from market_scout.quality.gate import deterministic_tool_checks, count_traceable_sources
             cfg = Configuration.from_runnable_config(config)
-            scoped_evidence = source_scoped_evidence_records(evidence, contract)
             checks = deterministic_tool_checks(rows, min_sources=cfg.quality_evaluation_min_sources,
                 evidence_registry=scoped_evidence, coverage_contract=contract)
             checks["source_count"] = count_traceable_sources(scoped_evidence)
@@ -278,17 +308,109 @@ class NativeResearchQuality:
                     "reason": reason, "deterministic_checks": checks, "evaluator_error": None,
                     "missing_information": [reason], "suggested_queries": ["针对当前问题补充不同的已授权来源"],
                     "gaps": [], "requirement_checks": []}
+        conflict_signals: list[str] = []
+        if caps.deterministic_first_tool_batch:
+            from market_scout.quality.gate import deterministic_tool_checks
+
+            cfg = Configuration.from_runnable_config(config)
+            if checks is None:
+                checks = deterministic_tool_checks(
+                    rows,
+                    min_sources=cfg.quality_evaluation_min_sources,
+                    evidence_registry=scoped_evidence,
+                    coverage_contract=contract,
+                )
+            conflict_signals = _detect_batch_conflict_signals(rows, scoped_evidence)
+            if not checks.get("passed", False):
+                failures = list(checks.get("failures") or [])
+                reason = (
+                    "确定性工具批次检查未通过（"
+                    + (", ".join(failures) or "deterministic_checks_failed")
+                    + "）；请修正工具错误并补充合格证据。"
+                )
+                deterministic_retry = {
+                    "decision": "retry",
+                    "accepted": False,
+                    "evaluation_source": "deterministic",
+                    "quality_rigor": cfg.quality_evaluation_rigor.value,
+                    "reason": reason,
+                    "deterministic_checks": checks,
+                    "evaluator_error": None,
+                    "missing_information": [reason],
+                    "suggested_queries": ["补充可验证的已授权来源证据"],
+                    "unresolved_conflicts": [],
+                    "gaps": [],
+                    "requirement_checks": [],
+                    "semantic_escalation_reasons": [],
+                }
+                await self._publish_quality_event(
+                    "tool_result",
+                    task_id=str(getattr(assignment, "task_id", "") or ""),
+                    result=deterministic_retry,
+                    accepted=False,
+                    dedupe_material={
+                        "topic": assignment.research_topic,
+                        "evidence_ids": sorted(
+                            str(row.get("evidence_id") or "")
+                            for row in scoped_evidence
+                            if isinstance(row, dict)
+                        ),
+                        "row_count": len(rows),
+                        "decision": "retry",
+                        "evaluation_source": "deterministic",
+                        "failures": failures,
+                    },
+                )
+                return deterministic_retry
+            if not conflict_signals:
+                deterministic_pass = {
+                    "decision": "complete",
+                    "accepted": True,
+                    "evaluation_source": "deterministic",
+                    "quality_rigor": cfg.quality_evaluation_rigor.value,
+                    "reason": (
+                        f"确定性工具批次检查通过（可追溯来源 {checks.get('source_count', 0)} 个，"
+                        f"结构化证据 {len(scoped_evidence)} 条，未检测到证据冲突）；"
+                        "语义覆核将在交接与报告审阅阶段执行。"
+                    ),
+                    "deterministic_checks": checks,
+                    "evaluator_error": None,
+                    "missing_information": [],
+                    "suggested_queries": [],
+                    "unresolved_conflicts": [],
+                    "gaps": [],
+                    "requirement_checks": [],
+                    "semantic_escalation_reasons": [],
+                }
+                await self._publish_quality_event(
+                    "tool_result",
+                    task_id=str(getattr(assignment, "task_id", "") or ""),
+                    result=deterministic_pass,
+                    accepted=True,
+                    dedupe_material={
+                        "topic": assignment.research_topic,
+                        "evidence_ids": sorted(
+                            str(row.get("evidence_id") or "")
+                            for row in scoped_evidence
+                            if isinstance(row, dict)
+                        ),
+                        "row_count": len(rows),
+                        "decision": "complete",
+                        "evaluation_source": "deterministic",
+                    },
+                )
+                return deterministic_pass
         from market_scout.quality.task_scope import QualityScopeViolation
         from market_scout.quality.gate import QualityInputBudgetExceeded
         try:
             result = await evaluate_tool_results(
                 assignment.research_topic, rows, config,
-                evidence_registry=source_scoped_evidence_records(evidence, contract),
+                evidence_registry=scoped_evidence,
                 coverage_contract=contract, requirement_ids=assignment.requirement_ids,
                 evaluator=self.evaluate,
             )
         except (QualityScopeViolation, QualityInputBudgetExceeded) as exc:
-            if config.get("metadata", {}).get("run_config_schema_version", 18) < 21:
+            if not caps.quality_scope_error_boundary:
                 raise
             code = "quality_scope_violation" if isinstance(exc, QualityScopeViolation) else "quality_input_incomplete"
             return {"decision": "retry", "accepted": False, "evaluation_status": "error",
@@ -336,7 +458,15 @@ class NativeResearchQuality:
                 "error": result.evaluator_error,
             },
         )
-        return {**result.model_dump(mode="json"), "accepted": accepted}
+        return {
+            **result.model_dump(mode="json"),
+            "accepted": accepted,
+            **(
+                {"semantic_escalation_reasons": conflict_signals}
+                if conflict_signals
+                else {}
+            ),
+        }
 
     async def handoff(self, outcome, contract, *, sibling_requirement_ids=None):
         sibling_kw = (
@@ -344,18 +474,65 @@ class NativeResearchQuality:
             if sibling_requirement_ids is not None
             else {}
         )
-        result = await evaluate_subagent_handoff(
-            outcome.research_topic,
-            outcome.model_dump(mode="json"),
-            self.config_provider(),
-            coverage_contract=contract,
-            requirement_ids=outcome.requirement_ids,
-            evaluator=self.evaluate,
-            **sibling_kw,
-        )
         config = self.config_provider()
+        try:
+            result = await evaluate_subagent_handoff(
+                outcome.research_topic,
+                outcome.model_dump(mode="json"),
+                config,
+                coverage_contract=contract,
+                requirement_ids=outcome.requirement_ids,
+                evaluator=self.evaluate,
+                **sibling_kw,
+            )
+        except QualityInputBudgetExceeded as exc:
+            cfg = Configuration.from_runnable_config(config)
+            oversized_summary = (
+                str(exc) == "quality_cited_evidence_does_not_fit"
+                or (
+                    str(exc) == "quality_payload_budget_too_small"
+                    and len(str(outcome.compressed_research or ""))
+                    > max(500, cfg.quality_evaluation_max_input_chars // 2)
+                )
+            )
+            if (
+                not oversized_summary
+                or not outcome.evidence_registry
+                or not contract_capabilities(config, default_version=18).reference_only_handoff_repair
+            ):
+                raise
+            from .research_agents import ResearchAssignment, _evidence_handoff_notes
+            assignment = ResearchAssignment(
+                task_id=outcome.task_id,
+                research_topic=outcome.research_topic,
+                requirement_ids=outcome.requirement_ids,
+            )
+            original_summary = outcome.compressed_research
+            outcome.compressed_research = await _evidence_handoff_notes(
+                self.models,
+                assignment,
+                outcome.evidence_registry,
+                cfg,
+                reference_only=True,
+            )
+            outcome.assessment["summary_repair"] = {
+                "attempts": 1,
+                "reason": str(exc),
+                "original_summary": original_summary,
+                "replacement_summary": outcome.compressed_research,
+            }
+            result = await evaluate_subagent_handoff(
+                outcome.research_topic,
+                outcome.model_dump(mode="json"),
+                config,
+                coverage_contract=contract,
+                requirement_ids=outcome.requirement_ids,
+                evaluator=self.evaluate,
+                **sibling_kw,
+            )
+            outcome.assessment["summary_repair"]["accepted"] = result.accepted
         if (outcome.task_id == "main-research"
-                and config.get("metadata", {}).get("run_config_schema_version", 0) >= 25):
+                and contract_capabilities(config, default_version=0).main_handoff_repair):
             final = await self._repair_main_handoff(
                 outcome, contract, result, config, sibling_requirement_ids=sibling_requirement_ids
             )
@@ -391,7 +568,11 @@ class NativeResearchQuality:
                                             requirement_ids=outcome.requirement_ids)
             outcome.assessment["summary_repair"] = {"attempts": 1, "reason": "supported_evidence_summary_mismatch",
                 "original_summary": outcome.compressed_research, "initial_assessment": result.model_dump(mode="json")}
-            options = {"reference_only": True} if config.get("metadata", {}).get("run_config_schema_version", 18) >= 20 else {}
+            options = (
+                {"reference_only": True}
+                if contract_capabilities(config, default_version=18).reference_only_handoff_repair
+                else {}
+            )
             outcome.compressed_research = await _evidence_handoff_notes(self.models, assignment, outcome.evidence_registry,
                                                                        Configuration.from_runnable_config(config), **options)
             result = await evaluate_subagent_handoff(

@@ -135,7 +135,7 @@ async def list_knowledge_bases(
         args.append(restrict_ids)
         filter_clause += f" AND kb.id=ANY(${len(args)}::uuid[])"
     if archived is not None:
-        filter_clause = (
+        filter_clause += (
             " AND kb.archived_at IS NOT NULL" if archived else " AND kb.archived_at IS NULL"
         )
     pool = await get_document_pool()

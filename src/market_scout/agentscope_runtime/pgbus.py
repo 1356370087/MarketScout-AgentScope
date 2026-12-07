@@ -133,8 +133,16 @@ class PostgreSQLMessageBus(MessageBus):
         await self.aclose()
 
     async def aclose(self) -> None:
-        for key in list(self._held):
-            await self.unlock(key)
+        held_items: list[tuple[str, str]] = []
+        for bucket in list(self._held_by_task.values()):
+            held_items.extend(bucket.items())
+            bucket.clear()
+        self._held_by_task.clear()
+        held_items.extend(self._held_fallback.items())
+        self._held_fallback.clear()
+        if self._engine is not None:
+            for key, token in held_items:
+                await self._unlock_token(key, token)
         if self._engine is not None:
             await self._engine.dispose()
             self._engine = None

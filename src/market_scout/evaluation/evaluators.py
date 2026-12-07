@@ -20,6 +20,11 @@ from market_scout.evaluation import (
     invoke_judge_structured_sync,
     langsmith_metric,
 )
+from market_scout.evaluation.judge import (
+    encode_untrusted_judge_payload,
+    enforce_judge_input_budget,
+)
+from market_scout.evaluation.native import EvaluationInputBudgetExceeded
 from market_scout.evaluation.execution import (
     content_coverage_requirements,
     evaluate_execution_compliance,
@@ -238,13 +243,31 @@ def _payload_from_structured_result(result: Any) -> Any:
     return arguments
 
 
+def _configured_judge_max_input_tokens() -> int | None:
+    raw = str(config_getenv("EVALUATION_JUDGE_MAX_INPUT_TOKENS", "") or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return None
+    return parsed if parsed > 0 else None
+
+
 def _invoke_structured_output(
     schema: type[BaseModel],
     messages: list[dict[str, Any]],
     *,
     attempts: int = 3,
+    max_input_tokens: int | None = None,
 ) -> Any:
     """Retry empty, invalid, and failed structured Judge responses uniformly."""
+    resolved_budget = (
+        max_input_tokens
+        if max_input_tokens is not None
+        else _configured_judge_max_input_tokens()
+    )
+    enforce_judge_input_budget(messages, resolved_budget)
     runner = _structured_output(schema)
     last_error: Exception | None = None
     last_failure_summary: str | None = None
@@ -268,6 +291,8 @@ def _invoke_structured_output(
             return schema.model_validate(
                 _decode_json_list_schema_fields(schema, unwrapped_payload)
             )
+        except EvaluationInputBudgetExceeded:
+            raise
         except Exception as exc:  # noqa: BLE001 -- Normalize provider errors before durable grading.
             last_error = exc
             last_failure_summary = _judge_failure_summary(
@@ -466,13 +491,11 @@ def _judge_messages(
     *,
     rubric: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Place all run-derived text in an explicitly untrusted envelope."""
+    """Place all run-derived text in an anti-escape untrusted envelope."""
     system_content = JUDGE_SECURITY_PROTOCOL
     if rubric:
         system_content = f"{system_content}\n\nEvaluation rubric:\n{rubric}"
-    payload = (
-        f"<untrusted_evaluation_payload>\n{content}\n</untrusted_evaluation_payload>"
-    )
+    payload = encode_untrusted_judge_payload(content)
     return [
         {"role": "system", "content": system_content},
         {"role": "user", "content": _judge_input(payload)},

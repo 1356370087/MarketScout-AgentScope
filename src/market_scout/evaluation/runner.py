@@ -157,15 +157,20 @@ def research_usage(view):
     }
 
 
-async def score_trial(case, trial, directory, budget, *, judge_repeats):
+async def score_trial(
+    case, trial, directory, budget, *, judge_repeats, attempt_suffix: str = ""
+):
     grade_codes(case, trial)
     if not any(g.kind == "model" for g in case.graders):
         return
+    dir_suffix = attempt_suffix.replace(":", "-") if attempt_suffix else ""
     for repeat in range(judge_repeats):
-        key = f"{trial.trial_id}:judge:{repeat}"
+        key = f"{trial.trial_id}:judge:{repeat}{attempt_suffix}"
         cap = min(250_000, budget.remaining)
         budget.reserve(key, cap)
-        judge_dir = Path(directory) / "judges" / trial.trial_id / str(repeat)
+        judge_dir = (
+            Path(directory) / "judges" / f"{trial.trial_id}{dir_suffix}" / str(repeat)
+        )
         started = time.monotonic()
         try:
             async with native_judge_session(
@@ -188,6 +193,118 @@ async def score_trial(case, trial, directory, budget, *, judge_repeats):
                 value["elapsed_seconds"] = time.monotonic() - started
                 trial.usage.setdefault("judges", []).append(value)
     apply_model_samples(trial)
+
+
+def classify_errored_trial(trial: EvalTrial, budget: ExperimentBudget) -> dict:
+    """Strictly separate retryable errored trials from unresolved paid calls.
+
+    Returns one of four actions:
+    - ``not_errored``: finalized trial; skip.
+    - ``unresolved_paid_call``: paid/external operation or spend reservation is
+      still unknown/reserved/unresolved; auto-retry is strictly forbidden.
+    - ``rescore_judge_only``: research completed and settled cleanly; retry only
+      Judge scoring while preserving the original attempt archive.
+    - ``safe_rerun_research``: no unresolved paid calls and no settled usable
+      research artifact; safe to archive and rerun research from scratch.
+    """
+    is_errored = bool(trial.error) or bool(trial.outputs.get("evaluation_error"))
+    if not is_errored:
+        return {
+            "action": "not_errored",
+            "reason": "trial_not_errored",
+            "unresolved_allocations": [],
+            "unresolved_operations": [],
+        }
+
+    prefix = f"{trial.trial_id}:"
+    unresolved_allocations = sorted(
+        key
+        for key, entry in (budget.data.get("allocations") or {}).items()
+        if (key == trial.trial_id or key.startswith(prefix))
+        and entry.get("status") in {"reserved", "unknown", "unresolved"}
+    )
+    unresolved_operations: list[str] = []
+    snapshot = trial.outputs.get("evaluation_snapshot")
+    if isinstance(snapshot, dict):
+        for op in snapshot.get("operations") or []:
+            if not isinstance(op, dict):
+                continue
+            state = str(op.get("state") or "")
+            kind = str(op.get("kind") or "")
+            is_paid = (
+                kind in {"gateway:model", "model_attempt"}
+                or kind.startswith("model:")
+                or bool(op.get("reserved"))
+            )
+            if state in {"started", "quarantined", "reserved", "unknown"} and is_paid:
+                unresolved_operations.append(str(op.get("key") or kind))
+    research_budget = (
+        trial.usage.get("research", {}).get("budget", {})
+        if isinstance(trial.usage, dict)
+        else {}
+    )
+    if isinstance(research_budget, dict):
+        reserved = research_budget.get("reserved") or {}
+        if isinstance(reserved, dict) and (
+            (reserved.get("cost_micro_usd") or 0) > 0
+            or (reserved.get("model_calls") or 0) > 0
+        ):
+            unresolved_operations.append("research_budget_reserved")
+
+    if unresolved_allocations or unresolved_operations:
+        return {
+            "action": "unresolved_paid_call",
+            "reason": "unresolved_paid_operation_requires_manual_reconciliation",
+            "unresolved_allocations": unresolved_allocations,
+            "unresolved_operations": sorted(set(unresolved_operations)),
+        }
+
+    if (
+        trial.runtime_status != "not_started"
+        and bool(trial.run_id)
+        and isinstance(snapshot, dict)
+        and not trial.outputs.get("evaluation_error")
+    ):
+        return {
+            "action": "rescore_judge_only",
+            "reason": "research_settled_retry_judge_only",
+            "unresolved_allocations": [],
+            "unresolved_operations": [],
+        }
+
+    return {
+        "action": "safe_rerun_research",
+        "reason": "no_unresolved_paid_calls_safe_to_rerun_research",
+        "unresolved_allocations": [],
+        "unresolved_operations": [],
+    }
+
+
+def _archive_errored_trial(
+    directory: Path, destination: Path, trial_id: str
+) -> tuple[int, Path]:
+    """Preserve the exact prior attempt JSON bytes under trials/archive/."""
+    archive_dir = Path(directory) / "trials" / "archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    attempt = 1
+    while True:
+        candidate = archive_dir / f"{trial_id}.attempt-{attempt:03d}.json"
+        if not candidate.exists():
+            candidate.write_bytes(destination.read_bytes())
+            return attempt, candidate
+        attempt += 1
+
+
+def _append_retry_audit(directory: Path, record: dict) -> None:
+    path = Path(directory) / "retry_audit.jsonl"
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(
+            json.dumps(
+                {"timestamp": datetime.now(UTC).isoformat(), **record},
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
 
 
 def agent_fingerprint():
@@ -243,6 +360,7 @@ async def run_dataset(
     first_repeat=0,
     as_of=None,
     isolated_runtime_directory=None,
+    retry_errored=False,
 ):
     if trials < 1 or judge_repeats < 1 or budget_usd <= 0:
         raise ValueError("positive_trials_repeats_and_budget_required")
@@ -319,14 +437,78 @@ async def run_dataset(
             for repeat in range(first_repeat, first_repeat + trials):
                 trial_id = f"{case.id}-{repeat:03d}"
                 destination = directory / "trials" / (trial_id + ".json")
+                attempt_suffix = ""
+                prior_archive_rel: str | None = None
+                retry_mode: str | None = None
                 if destination.exists():
                     saved = EvalTrial.model_validate_json(
                         destination.read_text(encoding="utf-8")
                     )
                     if saved.fingerprints.get("conditions") != fingerprint(conditions):
                         raise ValueError("trial_conditions_mismatch")
-                    results.append(saved)
-                    continue
+                    if not retry_errored:
+                        results.append(saved)
+                        continue
+                    decision = classify_errored_trial(saved, budget)
+                    action = decision["action"]
+                    if action == "not_errored":
+                        results.append(saved)
+                        continue
+                    if action == "unresolved_paid_call":
+                        _append_retry_audit(
+                            directory,
+                            {
+                                "trial_id": trial_id,
+                                **decision,
+                            },
+                        )
+                        results.append(saved)
+                        continue
+                    attempt_num, archive_path = _archive_errored_trial(
+                        directory, destination, trial_id
+                    )
+                    attempt_suffix = f":retry-{attempt_num:03d}"
+                    prior_archive_rel = archive_path.relative_to(directory).as_posix()
+                    retry_mode = action
+                    _append_retry_audit(
+                        directory,
+                        {
+                            "trial_id": trial_id,
+                            "attempt": attempt_num,
+                            "archive": prior_archive_rel,
+                            **decision,
+                        },
+                    )
+                    if action == "rescore_judge_only":
+                        retried = saved.model_copy(deep=True)
+                        retried.error = None
+                        retried.judge_samples = []
+                        retried.fingerprints.pop("scoring_judge", None)
+                        retried.fingerprints["prior_attempt_archive"] = prior_archive_rel
+                        retried.fingerprints["retry_mode"] = "rescore_judge_only"
+                        retried.usage.setdefault("prior_judges", []).extend(
+                            retried.usage.pop("judges", [])
+                        )
+                        try:
+                            await score_trial(
+                                case,
+                                retried,
+                                directory,
+                                budget,
+                                judge_repeats=judge_repeats,
+                                attempt_suffix=attempt_suffix,
+                            )
+                        except Exception as error:  # noqa: BLE001 -- Preserve interrupted retry artifacts.
+                            retried.error = type(error).__name__ + ":evaluation_interrupted"
+                            if not retried.grades:
+                                grade_codes(case, retried)
+                        finally:
+                            write_json(destination, retried.model_dump(mode="json"))
+                        results.append(retried)
+                        report(directory, results, expected=len(cases) * trials)
+                        if retried.error:
+                            return results
+                        continue
                 trial = EvalTrial(
                     case_id=case.id,
                     category=case.category,
@@ -349,17 +531,31 @@ async def run_dataset(
                                 case.corpus_refs,
                             ]
                         ),
+                        **(
+                            {
+                                "prior_attempt_archive": prior_archive_rel,
+                                "retry_mode": retry_mode,
+                            }
+                            if prior_archive_rel and retry_mode
+                            else {}
+                        ),
                     },
                 )
                 started = time.monotonic()
+                research_key = f"{trial_id}:research{attempt_suffix}"
+                run_subdir = (
+                    f"{trial_id}{attempt_suffix.replace(':', '-')}"
+                    if attempt_suffix
+                    else trial_id
+                )
                 try:
                     cap = budget.reserve(
-                        trial_id + ":research", min(1_000_000, budget.remaining)
+                        research_key, min(1_000_000, budget.remaining)
                     )
                     values = {**configs[case.id], "max_run_cost_micro_usd": cap}
                     fixture = (
                         FixtureEnvironment(case, Path(isolated_runtime_directory) / "fixtures" if isolated_runtime_directory
-                                           else directory / "environments" / trial_id,
+                                           else directory / "environments" / run_subdir,
                                            context_windows=(context_controls or {}).get("model_context_window_overrides"))
                         if mode == "fixed"
                         else None
@@ -394,7 +590,7 @@ async def run_dataset(
                             [{"role": "user", "content": case.question}],
                             {"configurable": public_config},
                             runs_dir=(Path(isolated_runtime_directory) / "run" if isolated_runtime_directory
-                                      else directory / "runtime" / trial_id),
+                                      else directory / "runtime" / run_subdir),
                             timeout=values.get("run_deadline_seconds", 1800),
                             resource_provider=fixture.resources if fixture else None,
                             interactions=case.interactions if fixture else (),
@@ -430,13 +626,18 @@ async def run_dataset(
                             trial.outputs.get("result", {}).get("error") in {"FileNotFoundError", "OperationalError", "ConnectionError"}):
                         trial.outputs["evaluation_error"] = "context_infrastructure_before_model_execution"
                     budget.settle(
-                        trial_id + ":research", trial.usage["research"]["budget"]
+                        research_key, trial.usage["research"]["budget"]
                     )
                     write_json(
                         destination, trial.model_dump(mode="json")
                     )  # Preserve research even if grading is interrupted.
                     await score_trial(
-                        case, trial, directory, budget, judge_repeats=judge_repeats
+                        case,
+                        trial,
+                        directory,
+                        budget,
+                        judge_repeats=judge_repeats,
+                        attempt_suffix=attempt_suffix,
                     )
                     # Missing pages are explicit errors in a closed corpus; successful recovery
                     # is judged by the case criteria, never by an internet fallback.

@@ -5,7 +5,7 @@ from contextlib import nullcontext
 
 from agentscope.message import SystemMsg, UserMsg
 
-from .judge import native_judge
+from .judge import enforce_judge_input_budget, native_judge
 from .metrics import EvaluationMetric, MetricStatus, normalize_evaluator_metric
 
 METRICS = (
@@ -86,11 +86,7 @@ async def evaluate_output(
             from market_scout.budgets import BudgetExhausted, DeadlineExceeded
 
             task_id = f"evaluation:{case_id}:{sample_id}:{metric}"
-            if max_input_tokens is not None:
-                # The report runtime uses the same conservative UTF-8 bound.
-                size = sum(len(m["content"].encode("utf8")) + 16 for m in messages)
-                if size > max_input_tokens:
-                    raise EvaluationInputBudgetExceeded("judge_input_exceeds_frozen_context")
+            enforce_judge_input_budget(messages, max_input_tokens)
             native = []
             for message in messages:
                 if message["role"] not in {"system", "user"}:

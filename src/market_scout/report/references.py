@@ -248,7 +248,8 @@ def _to_bibtex(ref: SourceRef, idx: int) -> str:
 
 
 _REFERENCE_TITLE = (r"(?:sources?|references?(?:\s+(?:and|&)\s+further\s+reading)?|"
-                    r"further\s+reading|来源|出处|参考(?:资料|文献|来源)(?:与延伸阅读)?)")
+                    r"further\s+reading|(?:资料|引用|信息|证据|主要)?来源(?:清单|列表)?|出处|"
+                    r"参考(?:资料|文献|来源)(?:与延伸阅读)?)")
 
 
 def is_sources_heading(value: str) -> bool:

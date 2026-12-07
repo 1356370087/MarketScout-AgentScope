@@ -181,14 +181,18 @@ class NativeResearchStages:
             + "\n"
             + state.memory_context
         )
-        modern = self.config_provider().get("metadata", {}).get("run_config_schema_version", 18) >= 18
+        from .contract_policy import contract_capabilities
+
+        stage_config = self.config_provider()
+        caps = contract_capabilities(stage_config, default_version=18)
+        modern = caps.modern_contract
         if modern:
             prompt += "\nReturn requirements quoted verbatim from the ORIGINAL user messages, not the brief. Split factual questions from recommendations, format, source counts, research dates and no-fabrication constraints. Include every core question. Classify recommendations/format as deliverable and source/execution rules as process. Quote mixed clauses as separate exact spans. Entities are the user's research/comparison subjects, not search providers, execution tools or incidental scenario technologies. Propose their official website homepages, not just documentation subtrees, without certifying ownership."
-            if self.config_provider().get("metadata", {}).get("quality_policy_version", QUALITY_POLICY_VERSION) in {"quality-gate-v5", "quality-gate-v6"}:
+            if stage_config.get("metadata", {}).get("quality_policy_version", QUALITY_POLICY_VERSION) in {"quality-gate-v5", "quality-gate-v6"}:
                 prompt += "\nFor each compound factual requirement, populate facets with exact substrings for its independently answerable aspects. Cover every word/qualifier of the original clause except numbering, punctuation and conjunctions; do not split an indivisible technical term. For comparisons, entities must include each explicitly compared subject. Each subject must answer every applicable factual aspect; one product's evidence cannot substitute for another's."
-            if self.config_provider().get("metadata", {}).get("quality_policy_version", QUALITY_POLICY_VERSION) == "quality-gate-v6":
+            if stage_config.get("metadata", {}).get("quality_policy_version", QUALITY_POLICY_VERSION) == "quality-gate-v6":
                 prompt += "\nKeep a hypothetical condition together with the question it governs. A user saying 'if/when X, does Y?' is not asserting that X always occurs or asking you to prove X. Likewise, a quoted claim to verify or correct is not a required true conclusion. Do not split away if/when, negation, whether, or correction intent."
-            if self.config_provider().get("metadata", {}).get("run_config_schema_version", 18) >= 22:
+            if caps.delegated_questions:
                 prompt += "\nWhen the user delegates a question to a researcher, quote that question as a factual requirement in addition to the process directive. Facets must be independently answerable; do not create facts from action prefixes such as '主研究直接核实' or unfinished subject prefixes ending in '的'."
         result = await self.models.structured(
             "supervisor",
@@ -207,18 +211,18 @@ class NativeResearchStages:
         if modern:
             from market_scout.quality.planning import compile_planned_requirements
             contract = compile_planned_requirements(source_messages, result.requirements, brief=result.research_brief,
-                atomic=self.config_provider().get("metadata", {}).get("quality_policy_version", QUALITY_POLICY_VERSION) in {"quality-gate-v5", "quality-gate-v6"},
+                atomic=stage_config.get("metadata", {}).get("quality_policy_version", QUALITY_POLICY_VERSION) in {"quality-gate-v5", "quality-gate-v6"},
                 entities=result.entities,
-                preserve_conditions=self.config_provider().get("metadata", {}).get("quality_policy_version", QUALITY_POLICY_VERSION) == "quality-gate-v6",
-                preserve_scope=self.config_provider().get("metadata", {}).get("run_config_schema_version", 18) >= 20,
-                task_scopes=self.config_provider().get("metadata", {}).get("run_config_schema_version", 18) >= 21,
-                delegated_questions=self.config_provider().get("metadata", {}).get("run_config_schema_version", 18) >= 22)
+                preserve_conditions=stage_config.get("metadata", {}).get("quality_policy_version", QUALITY_POLICY_VERSION) == "quality-gate-v6",
+                preserve_scope=caps.preserve_scope,
+                task_scopes=caps.task_scopes,
+                delegated_questions=caps.delegated_questions)
         else:
             contract = contract.model_copy(update={"schema_version": 2})
-        cfg = Configuration.from_runnable_config(self.config_provider())
+        cfg = Configuration.from_runnable_config(stage_config)
         state.research_brief = result.research_brief
         state.coverage_contract = contract.model_dump(mode="json")
-        if self.config_provider().get("metadata", {}).get("run_config_schema_version", 0) >= 28:
+        if contract_capabilities(stage_config, default_version=0).page_limit_is_process:
             from market_scout.quality.contract import research_page_limit
             for requirement in state.coverage_contract["requirements"]:
                 if not requirement.get("subject") and research_page_limit(requirement["text"]) is not None:
@@ -319,10 +323,11 @@ class NativeResearchStages:
             self.config_provider()
         ).enable_human_in_loop:
             return
+        from .contract_policy import contract_capabilities
         from .research_quality import admitted_findings
         config = self.config_provider()
         findings = admitted_findings(state.findings, config)
-        if config.get("metadata", {}).get("run_config_schema_version", 0) >= 25 and not any(
+        if contract_capabilities(config, default_version=0).require_admitted_evidence_for_report and not any(
                 f.get("evidence_registry") for f in findings):
             state.outline = "资料不足，尚无通过交接审核的可引用证据。报告将列出缺口。"
             return
@@ -351,10 +356,11 @@ class NativeResearchStages:
         return PendingDecision(stage="outline_approval", question=state.outline)
 
     async def final_report_generation(self, state):
+        from .contract_policy import contract_capabilities
         from .research_quality import admitted_findings
         config = self.config_provider()
         findings = admitted_findings(state.findings, config)
-        if (not self.report_writer and config.get("metadata", {}).get("run_config_schema_version", 0) >= 25
+        if (not self.report_writer and contract_capabilities(config, default_version=0).require_admitted_evidence_for_report
                 and not any(f.get("evidence_registry") for f in findings)):
             state.final_report = "资料不足，尚无通过交接审核的可引用证据。"
             state.completion_outcome.update(action="complete_partial", reason="insufficient_evidence")

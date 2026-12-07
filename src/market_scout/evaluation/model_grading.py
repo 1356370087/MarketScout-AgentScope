@@ -7,8 +7,13 @@ from pydantic import Field
 
 from .contracts import Contract, trial_verdict
 from .graders import result
-from .judge import JUDGE_SECURITY_PROTOCOL
+from .judge import (
+    JUDGE_SECURITY_PROTOCOL,
+    encode_untrusted_judge_payload,
+    enforce_judge_input_budget,
+)
 from .legacy_cli import aggregate_score, assess_quality, reconcile_judge_metrics
+from .native import EvaluationInputBudgetExceeded
 
 
 class SemanticGrade(Contract):
@@ -48,6 +53,26 @@ async def grade_models(case, trial, session, *, repeat=0):
                 "outputs": trial.outputs,
                 "observed_state": trial.observed_state,
             }
+            rubric_messages = [
+                SystemMsg(
+                    "system",
+                    JUDGE_SECURITY_PROTOCOL
+                    + "\n"
+                    + spec.parameters["rubric"]
+                    + "\nReturn sufficient_evidence=false and score=null when observations are missing. Cite supplied field paths; never invent evidence.",
+                ),
+                UserMsg("user", encode_untrusted_judge_payload(payload)),
+            ]
+            try:
+                enforce_judge_input_budget(
+                    rubric_messages,
+                    getattr(session, "max_input_tokens", None),
+                )
+            except EvaluationInputBudgetExceeded:
+                grades.append(
+                    result(spec, "unknown", "judge_input_exceeds_frozen_context")
+                )
+                continue
             with session.recovery.task(
                 f"evaluation:{case.id}:{trial.trial_id}:rubric:{spec.id}:{repeat}"
             ):
@@ -56,16 +81,7 @@ async def grade_models(case, trial, session, *, repeat=0):
                     "",
                     SemanticGrade,
                     {},
-                    messages=[
-                        SystemMsg(
-                            "system",
-                            JUDGE_SECURITY_PROTOCOL
-                            + "\n"
-                            + spec.parameters["rubric"]
-                            + "\nReturn sufficient_evidence=false and score=null when observations are missing. Cite supplied field paths; never invent evidence.",
-                        ),
-                        UserMsg("user", json.dumps(payload, ensure_ascii=False)),
-                    ],
+                    messages=rubric_messages,
                 )
             if not grade.sufficient_evidence or grade.score is None:
                 grades.append(result(spec, "unknown", grade.reason))

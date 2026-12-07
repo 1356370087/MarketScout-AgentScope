@@ -14,7 +14,7 @@ from sqlalchemy import select, update, insert, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from security.rbac import Principal, require_active_user
 from market_scout.research_time import business_time_fields
-from . import schema as s
+from . import runtime, schema as s
 from .contracts import (BootstrapRequest, ConfigurationDocument, DraftRequest, UpdateDraft, PublishRequest,
     PreviewRequest, PreferencesRequest, CredentialRequest, CredentialReplacement, ImportRequest,
     UserQuotaLimits, MaintenanceRequest)
@@ -53,7 +53,9 @@ async def real_user(user: Principal = Depends(require_active_user)):
 @setup_router.get("/status")
 async def setup_status():
     state = await get_store().state()
-    return {"initialized": state["initialized"], "configured": bool(state["active_revision"]),
+    managed = runtime.enabled()
+    return {"initialized": state["initialized"], "configured": (not managed) or bool(state["active_revision"]),
+            "managed_configuration": managed,
             "setup_available": bool(os.getenv("PLATFORM_SETUP_TOKEN")) and not state["initialized"]}
 
 
@@ -99,7 +101,9 @@ async def catalog(user=Depends(real_user)):
 
 @router.get("/status")
 async def status(user=Depends(real_user)):
-    return business_time_fields(await get_store().state())
+    payload = business_time_fields(await get_store().state())
+    payload["managed_configuration"] = runtime.enabled()
+    return payload
 
 
 @router.get("/configurations")

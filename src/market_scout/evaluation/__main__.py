@@ -28,6 +28,11 @@ def parser():
         "--case", dest="case_ids", action="append", help="只运行指定任务，可重复指定"
     )
     run.add_argument("--model", help="将研究角色固定为已授权的模型组；不改变 Judge")
+    run.add_argument(
+        "--retry-errored",
+        action="store_true",
+        help="安全重试已有失败试验：保留原档案，区分仅重评 Judge、可重跑研究与禁止自动重试的未决付费调用",
+    )
     context = commands.add_parser("context-ab", help="在统一费用上限内比较原生上下文压缩策略")
     context.add_argument("--dataset", type=Path)
     context.add_argument("--output", type=Path, required=True)
@@ -113,6 +118,7 @@ def main(argv=None):
                     budget_usd=args.budget_usd,
                     case_ids=args.case_ids,
                     model=args.model,
+                    retry_errored=args.retry_errored,
                 )
             )
             manifest = json.loads(

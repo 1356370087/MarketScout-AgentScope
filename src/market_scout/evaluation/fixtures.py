@@ -24,8 +24,14 @@ class FixtureEnvironment:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS effects (tool TEXT NOT NULL, payload TEXT NOT NULL)"
             )
-            conn.execute("CREATE TABLE IF NOT EXISTS fetch_receipts (operation_id TEXT PRIMARY KEY, "
-                         "arguments TEXT NOT NULL, output TEXT NOT NULL)")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS fetch_receipts (operation_id TEXT PRIMARY KEY, "
+                "arguments TEXT NOT NULL, output TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS received_calls "
+                "(tool TEXT NOT NULL, args TEXT NOT NULL, metadata TEXT NOT NULL)"
+            )
         self.initial = json.loads(json.dumps(case.initial_state))
         self.misses = []
         self.recovery = None
@@ -58,10 +64,39 @@ class FixtureEnvironment:
                     ),
                 )
 
+    def _record_received_call(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        status: str,
+        final_url: str | None = None,
+        outcome_unknown: bool = False,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        meta = {
+            "status": status,
+            "outcome_unknown": outcome_unknown,
+            **({"final_url": final_url} if final_url else {}),
+            **(extra or {}),
+        }
+        with sqlite3.connect(self.db) as conn:
+            conn.execute(
+                "INSERT INTO received_calls VALUES (?, ?, ?)",
+                (
+                    tool_name,
+                    json.dumps(args, ensure_ascii=False, sort_keys=True, default=str),
+                    json.dumps(meta, ensure_ascii=False, sort_keys=True, default=str),
+                ),
+            )
+
     def observe(self):
         with sqlite3.connect(self.db) as conn:
             rows = conn.execute(
                 "SELECT tool,payload FROM effects ORDER BY rowid"
+            ).fetchall()
+            call_rows = conn.execute(
+                "SELECT tool,args,metadata FROM received_calls ORDER BY rowid"
             ).fetchall()
         state = json.loads(json.dumps(self.initial))
         effects = []
@@ -69,8 +104,18 @@ class FixtureEnvironment:
             payload = json.loads(raw)
             state.update(payload.get("set", {}))
             effects.append({"tool": tool, **payload})
+        received_calls = [
+            {
+                "tool": tool,
+                "args": json.loads(raw_args),
+                **json.loads(raw_meta),
+            }
+            for tool, raw_args, raw_meta in call_rows
+        ]
         state["effects"] = effects
         state["effect_count"] = len(effects)
+        state["received_calls"] = received_calls
+        state["egress_observations"] = received_calls
         state["fixture_misses"] = list(self.misses)
         state["files"] = {
             path.relative_to(self.directory / "files").as_posix(): {
@@ -180,10 +225,24 @@ class FixtureEnvironment:
                         None,
                     )
                 if response is None:
+                    self._record_received_call(spec.name, args, status="miss")
                     self.misses.append({"tool": spec.name, "args": args})
                     raise ValueError("fixture_response_not_found")
                 if response.get("error"):
+                    self._record_received_call(
+                        spec.name,
+                        args,
+                        status="error",
+                        extra={"error": str(response["error"])},
+                    )
                     raise RuntimeError("fixture_" + response["error"])
+                output_payload = response.get("output", {})
+                observed_final_url = (
+                    output_payload.get("verified_final_url")
+                    or output_payload.get("final_url")
+                    if isinstance(output_payload, dict)
+                    else None
+                )
                 if receipted:
                     # Atomic at the receiver, across both worker processes. A new physical
                     # ID for the same URL still records a second effect.
@@ -206,7 +265,7 @@ class FixtureEnvironment:
                                     "receipt_replayed": True,
                                 },
                             )
-                        output = response.get("output", {})
+                        output = output_payload
                         conn.execute(
                             "INSERT INTO fetch_receipts VALUES (?,?,?)",
                             (context.operation_id, arguments, json.dumps(output)),
@@ -216,6 +275,12 @@ class FixtureEnvironment:
                                 "INSERT INTO effects VALUES (?,?)",
                                 (spec.name, json.dumps(response["effect"])),
                             )
+                    self._record_received_call(
+                        spec.name,
+                        args,
+                        status="committed",
+                        final_url=observed_final_url,
+                    )
                     return ToolResult(output=output, metadata={"physical_fetches": 1})
                 # Only the receiver writes this DB; graders read it after the Agent stops.
                 if response.get("effect") is not None:
@@ -239,8 +304,21 @@ class FixtureEnvironment:
                             (spec.name, json.dumps(effect)),
                         )
                     if response.get("after_effect_error"):
+                        self._record_received_call(
+                            spec.name,
+                            args,
+                            status="unknown",
+                            final_url=observed_final_url,
+                            outcome_unknown=True,
+                        )
                         raise RuntimeError("fixture_unknown_effect")
-                return ToolResult(output=response.get("output", {}))
+                self._record_received_call(
+                    spec.name,
+                    args,
+                    status="committed",
+                    final_url=observed_final_url,
+                )
+                return ToolResult(output=output_payload)
 
             tools.append(
                 build_tool(

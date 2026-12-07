@@ -337,7 +337,8 @@ def production_resources(runs_dir, *, launcher_factory=None, worker_task_id=None
                 frozen, credentials = split_gateway_registration(config)
                 credentials["LITELLM_RUN_KEY"] = lease.key
                 control = SandboxGatewayControlClient(cfg)
-                stack.push_async_callback(control.aclose)
+                if hasattr(control, "aclose"):
+                    stack.push_async_callback(control.aclose)
                 # Register cleanup before sending: a timeout may follow successful registration.
                 stack.push_async_callback(
                     control.unregister_run, run_id=run_id, fence_token=fence
