@@ -2,6 +2,8 @@
 
 import asyncio
 from contextlib import nullcontext
+import json
+import time
 from uuid import uuid4
 
 from pydantic import Field
@@ -14,7 +16,7 @@ from market_scout.quality.contract import (
 from market_scout.tools.base import ToolResult
 
 from .research_agents import ResearchAssignment, ResearchHandoff, _Topic, _SourceProposal, _control_tool
-from .research_quality import assess_handoff, quality_enforced
+from .research_quality import assess_handoff, partial_verified_finding, quality_enforced
 
 
 MAIN_PROMPT = """You are the lead researcher responsible for the entire research brief. Today is {date}.
@@ -89,9 +91,12 @@ class AdaptiveResearch:
         if cache:
             assessment = outcome.assessment["handoff"]
             prior = (await cache.progress()).get("tasks", {}).get(outcome.task_id, {})
+            admitted_rows = outcome.evidence_registry
+            if quality_enforced(self.config_provider()) and not assessment.get("accepted"):
+                partial = partial_verified_finding(outcome.model_dump(mode="json"))
+                admitted_rows = partial["evidence_registry"] if partial is not None else []
             await cache.progress({
-                "admitted": {row["evidence_id"]: row for row in outcome.evidence_registry
-                             if not quality_enforced(self.config_provider()) or assessment.get("accepted")},
+                "admitted": {row["evidence_id"]: row for row in admitted_rows},
                 "assessments": {outcome.task_id: assessment},
                 "tasks": {outcome.task_id: {**prior, "status": "completed",
                     "admission_status": assessment["admission_status"],
@@ -99,6 +104,110 @@ class AdaptiveResearch:
             })
         from .public_findings import publish_handoff_sources
         await publish_handoff_sources(self.models, outcome)
+
+    async def review_main_completion(self, agent, assignment, contract, summary, evidence, observations, completion):
+        """Run the handoff gate before main-research exits so actionable gaps can be fixed in-loop."""
+        config = self.config_provider()
+        if not quality_enforced(config) or self.source_proposals:
+            return True, None
+        main_sibling_requirement_ids = {
+            str(rid)
+            for other_outcome in self.results.values()
+            if other_outcome.assessment.get("handoff", {}).get("admission_status") != "rejected"
+            for rid in (other_outcome.requirement_ids or [])
+        }
+        candidate = ResearchHandoff(
+            task_id=assignment.task_id,
+            research_topic=assignment.research_topic,
+            requirement_ids=assignment.requirement_ids,
+            compressed_research=summary or "",
+            evidence_registry=list(evidence),
+            assessment={"tool_batches": observations.assessments,
+                        "compression": {"status": "same_context", "attempts": 0}},
+            termination="research_complete",
+            agent_state={},
+        )
+        cache_key = (
+            tuple(sorted(str(row.get("evidence_id") or "") for row in evidence if isinstance(row, dict))),
+            str(summary or ""),
+        )
+        assessment = await assess_handoff(
+            getattr(self.researcher, "quality", None),
+            candidate,
+            contract,
+            config,
+            sibling_requirement_ids=main_sibling_requirement_ids,
+        )
+        self._reviewed_handoff = {
+            "key": cache_key,
+            "assessment": assessment,
+            "compressed_research": candidate.compressed_research,
+            "summary_repair": candidate.assessment.get("summary_repair"),
+        }
+        if assessment.get("evaluation_status") == "evaluated" and not assessment.get("evaluator_error"):
+            self._last_evaluated_handoff = dict(self._reviewed_handoff)
+        if assessment.get("accepted") is True:
+            return True, None
+        cfg = Configuration.from_runnable_config(config)
+        rework_rounds = int(agent.state.middle_context.get("main_handoff_rework_rounds", 0))
+        max_rework = max(0, int(cfg.max_supplement_rounds))
+        actionable_gaps = [
+            gap for gap in (assessment.get("gaps") or [])
+            if isinstance(gap, dict) and gap.get("kind") in {"factual", "conflict"}
+        ]
+        has_retrieval_gap = bool(
+            actionable_gaps
+            or assessment.get("follow_up_tasks")
+            or assessment.get("missing_information")
+        )
+        has_actionable = has_retrieval_gap or bool(assessment.get("unsupported_claims"))
+        if (
+            rework_rounds >= max_rework
+            or not has_actionable
+            or assessment.get("evaluator_error")
+            or agent.state.middle_context.get("main_handoff_rework_last_key") == list(cache_key[0])
+        ):
+            return True, None
+        min_turns = 2 if has_retrieval_gap else 1
+        if completion.reasoning_calls + min_turns > completion.limit:
+            return True, None
+        if cfg.research_efficiency_mode == "bounded":
+            from market_scout.agentscope_runtime.efficiency import research_budget_reason
+            from market_scout.agentscope_runtime.runtime_limits import current_deadline_at
+            deadline = current_deadline_at()
+            if deadline is not None and deadline - time.time() <= cfg.model_call_timeout_seconds:
+                return True, None
+            if await research_budget_reason(self.models, config):
+                return True, None
+        agent.state.middle_context["main_handoff_rework_rounds"] = rework_rounds + 1
+        agent.state.middle_context["main_handoff_rework_last_key"] = list(cache_key[0])
+        self._reviewed_handoff = None
+        feedback_payload = {
+            "round": rework_rounds + 1,
+            "max_rounds": max_rework,
+            "reason": assessment.get("reason", ""),
+            "missing_information": assessment.get("missing_information") or [],
+            "unsupported_claims": assessment.get("unsupported_claims") or [],
+            "follow_up_tasks": assessment.get("follow_up_tasks") or [],
+            "gaps": [
+                {k: gap.get(k) for k in ("requirement_id", "kind", "reason", "next_query") if gap.get(k) is not None}
+                for gap in (assessment.get("gaps") or [])
+                if isinstance(gap, dict) and gap.get("kind") in {"factual", "conflict"}
+            ],
+            "requirement_coverage": [
+                {k: row.get(k) for k in ("requirement_id", "status", "explanation")}
+                for row in (assessment.get("requirement_coverage") or [])
+                if isinstance(row, dict)
+            ],
+        }
+        message = (
+            f"交接质量门禁未准入（第 {rework_rounds + 1}/{max_rework} 轮定向补证）："
+            "请仅针对以下缺口和 next_query 执行定向检索、核验或修正引用归属；"
+            "保留已通过核验的合规证据，不要重复已完成工作。补齐后再次调用 ResearchComplete。"
+            "若受来源范围或预算限制确实无法补齐，请如实说明已查范围与缺口边界后提交。\n"
+            + json.dumps(feedback_payload, ensure_ascii=False)
+        )
+        return False, message
 
     async def before_complete(self, context):
         if self.active:
@@ -164,6 +273,8 @@ class AdaptiveResearch:
                         for row in self.initial_findings if row["task_id"] != "main-research"}
         self.active = {}
         self.source_proposals = []
+        self._reviewed_handoff = None
+        self._last_evaluated_handoff = None
         semaphore = asyncio.Semaphore(cfg.max_concurrent_research_units)
         assignment = ResearchAssignment(task_id="main-research", research_topic=brief,
                                         requirement_ids=list(coverage.delegable_requirement_ids()))
@@ -251,14 +362,37 @@ class AdaptiveResearch:
                 if other_outcome.assessment.get("handoff", {}).get("admission_status") != "rejected"
                 for rid in (other_outcome.requirement_ids or [])
             }
-            with recovery.task(assignment.task_id) if recovery and config.get("metadata", {}).get("run_config_schema_version", 0) >= 25 else nullcontext():
-                result.assessment["handoff"] = await assess_handoff(
-                    getattr(self.researcher, "quality", None),
-                    result,
-                    contract,
-                    config,
-                    sibling_requirement_ids=main_sibling_requirement_ids,
-                )
+            final_key = (
+                tuple(sorted(str(row.get("evidence_id") or "") for row in result.evidence_registry if isinstance(row, dict))),
+                str(result.compressed_research or ""),
+            )
+            cached_review = self._reviewed_handoff
+            prior_eval = self._last_evaluated_handoff
+            if cached_review and cached_review.get("key") == final_key:
+                result.assessment["handoff"] = cached_review["assessment"]
+                if cached_review.get("summary_repair") is not None:
+                    result.assessment["summary_repair"] = cached_review["summary_repair"]
+                    result.compressed_research = cached_review["compressed_research"]
+            elif (
+                result.termination in {"report_budget_reserved", "report_time_reserved", "task_time_reserved"}
+                and prior_eval is not None
+                and set(prior_eval["key"][0]).issubset(set(final_key[0]))
+            ):
+                # Rework hit a time/budget reserve before submitting a new ResearchComplete:
+                # preserve the last Judge-verified handoff assessment instead of wiping coverage.
+                result.assessment["handoff"] = prior_eval["assessment"]
+                result.compressed_research = prior_eval["compressed_research"]
+                if prior_eval.get("summary_repair") is not None:
+                    result.assessment["summary_repair"] = prior_eval["summary_repair"]
+            else:
+                with recovery.task(assignment.task_id) if recovery and config.get("metadata", {}).get("run_config_schema_version", 0) >= 25 else nullcontext():
+                    result.assessment["handoff"] = await assess_handoff(
+                        getattr(self.researcher, "quality", None),
+                        result,
+                        contract,
+                        config,
+                        sibling_requirement_ids=main_sibling_requirement_ids,
+                    )
             state = result.agent_state
             middle = state.setdefault("middle_context", {})
             middle["coverage_ledger"] = self.initial_coverage_ledger
@@ -274,7 +408,7 @@ class AdaptiveResearch:
             }
             if quality_enforced(self.config_provider()):
                 from dataclasses import asdict
-                from market_scout.completion import CompletionPolicyContext, ResearchCompletionPolicy
+                from market_scout.completion import CompletionDecision, CompletionPolicyContext, CompletionPolicyResult, ResearchCompletionPolicy
                 from market_scout.quality.contract import merge_coverage_ledger
                 from market_scout.quality.gate import HandoffAssessment, count_traceable_sources
                 from market_scout.evidence import required_source_count
@@ -286,8 +420,27 @@ class AdaptiveResearch:
                         ledger = merge_coverage_ledger(ledger, task_id=handoff.task_id,
                             assessment=HandoffAssessment.model_validate(checked),
                             owned_requirement_ids=handoff.requirement_ids)
+                partial_result = None if assessment.get("accepted") else partial_verified_finding(result.model_dump(mode="json"))
+                if partial_result is not None:
+                    verified_supported = set(partial_result["partial_verified_requirement_ids"])
+                    retained_ids = {str(row["evidence_id"]) for row in partial_result["evidence_registry"]}
+                    for row in assessment.get("requirement_coverage") or ():
+                        rid = str(row.get("requirement_id") or "")
+                        if rid in verified_supported and ledger.get(rid, {}).get("status") != "supported":
+                            ev_ids = [str(eid) for eid in (row.get("evidence_ids") or ()) if str(eid) in retained_ids]
+                            if ev_ids:
+                                ledger[rid] = {
+                                    "status": "supported",
+                                    "evidence_ids": ev_ids,
+                                    "task_ids": [result.task_id],
+                                    "caveats": list(assessment.get("caveats") or ()),
+                                }
                 middle["coverage_ledger"] = ledger
-                admitted = result.evidence_registry if assessment.get("accepted") else []
+                admitted = (
+                    result.evidence_registry
+                    if assessment.get("accepted")
+                    else (partial_result["evidence_registry"] if partial_result is not None else [])
+                )
                 gaps = tuple(rid for rid in assignment.requirement_ids if ledger.get(rid, {}).get("status") != "supported") if cfg.quality_evaluation_enabled else ()
                 decision = ResearchCompletionPolicy(min_sources=required_source_count(cfg.quality_evaluation_min_sources, contract)).evaluate(
                     CompletionPolicyContext(explicit_completion_succeeded=result.termination == "research_complete",
@@ -296,6 +449,12 @@ class AdaptiveResearch:
                         unresolved_conflicts=tuple(gap.get("reason", "unresolved_conflict") for gap in assessment.get("gaps", []) if gap.get("kind") == "conflict"),
                         research_stop_reason="source_scope_review_required" if self.source_proposals else None,
                         exhausted_reason=result.termination))
+                if not assessment.get("accepted") and decision.action is CompletionDecision.COMPLETE:
+                    decision = CompletionPolicyResult(
+                        CompletionDecision.COMPLETE_PARTIAL,
+                        "handoff_rejected",
+                        decision.gaps or ("handoff_rejected",),
+                    )
                 middle["business_completion"] = asdict(decision)
                 middle["quality_gate"] = {"status": "passed" if decision.action.value == "complete" else "partial",
                     "handoff": assessment, "reason": decision.reason, "gaps": list(decision.gaps)}

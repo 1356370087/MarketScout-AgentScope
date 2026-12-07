@@ -65,23 +65,28 @@ def make_search_documents(models=None):
                 dedupe_key=operation + ":knowledge:failed")
             raise
         evidence = document_evidence(result["results"])
+        compact_results = [
+            {k: v for k, v in item.items() if k != "neighbor_segments"}
+            if isinstance(item, dict) else item
+            for item in result["results"]
+        ]
         await publish_task_activity(context.config, "tool.completed", kind="tool", phase="evidence_review",
             status="success" if result["rerank_completed"] else "warning", title="资料检索结果",
             summary="已完成语义重排。" if result["rerank_completed"] else "语义重排未完成，当前为融合检索结果。",
             duration_ms=(time.perf_counter() - started) * 1000,
             payload={"tool_call_id": context.tool_call_id, "tool_name": "search_documents",
-                     "source_count": len(result["results"]), "knowledge_query_id": result["query_id"],
+                     "source_count": len(compact_results), "knowledge_query_id": result["query_id"],
                      "rerank_completed": result["rerank_completed"], "retrieval_profile": result["profile"].get("version")},
             dedupe_key=operation + ":knowledge:complete")
         for source in extract_public_sources({"evidence_registry": evidence}, limit=50):
             await publish_task_activity(context.config, "source.discovered", kind="source", phase="evidence_review",
                 status="success", title=source["title"], summary="来自本次固定的发布代次。", payload=source,
                 dedupe_key=operation + ":knowledge:source:" + source["source_id"])
-        return ToolResult(output=json.dumps({**result, "source_type": "local_document", "evidence": evidence}, ensure_ascii=False),
+        return ToolResult(output=json.dumps({**result, "results": compact_results, "source_type": "local_document", "evidence": evidence}, ensure_ascii=False),
             metadata={"knowledge_query_id": result["query_id"],
                       "rerank_completed": result["rerank_completed"],
                       "retrieval_profile": result["profile"].get("version"),
-                      "source_count": len(result["results"])})
+                      "source_count": len(compact_results)})
 
     tool = build_tool(name="search_documents", input_schema=SearchDocumentsInput,
         description=DESCRIPTION, call=call, origin=ToolOrigin.LOCAL_DOCUMENT,

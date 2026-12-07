@@ -26,8 +26,13 @@ async def publish_handoff_sources(models, outcome):
     if recovery is None:
         return []
     assessment = outcome.assessment.get("handoff", {})
+    source_registry = outcome.evidence_registry
     if assessment.get("admission_status") == "rejected":
-        return []
+        from market_scout.agentscope_runtime.research_quality import partial_verified_finding
+        partial = partial_verified_finding(outcome.model_dump(mode="json"))
+        if partial is None:
+            return []
+        source_registry = partial["evidence_registry"]
     publisher = NativeEventPublisher(recovery.store, recovery.lease)
     # Only source metadata crosses this boundary; excerpts and raw results do not.
     records = [
@@ -35,7 +40,7 @@ async def publish_handoff_sources(models, outcome):
             "source_url", "source_uri", "source_title", "source_type",
             "document_id", "chunk_id", "locator", "generation_id",
         ) if key in record}
-        for record in outcome.evidence_registry
+        for record in source_registry
     ]
     sources = extract_public_sources({"evidence_registry": records}, limit=100)
     for source in sources:

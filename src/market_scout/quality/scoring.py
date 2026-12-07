@@ -2,27 +2,19 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
-import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from datetime import date
-from typing import TYPE_CHECKING, Any, Literal, cast
-from urllib.parse import urlsplit
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from market_scout.config_types import RuntimeConfig
-from pydantic import BaseModel, Field, ValidationError, create_model, model_validator
-from pydantic.json_schema import SkipJsonSchema
+from pydantic import BaseModel, Field, ValidationError, create_model
 
 from market_scout.configuration import QUALITY_POLICY_VERSION, Configuration
 from market_scout.evidence import (
-    SourceScopeStatus,
-    classify_evidence_source,
-    required_source_count,
     contract_has_source_constraints,
-    is_evidence_eligible,
     source_scoped_evidence_records,
 )
 from market_scout.models.protocol_errors import (
@@ -35,9 +27,6 @@ from market_scout.quality.contract import (
     RequirementCoverage,
     ResearchCoverageContract,
     ResearchRiskProfile,
-    coverage_requirement_display_text,
-    is_delegable_requirement,
-    original_requirement_context,
     resolve_handoff_admission,
     task_coverage_contract,
 )
@@ -55,49 +44,22 @@ from market_scout.quality.procedures import (
     procedural_requirement_ids,
     procedure_protocol_errors,
 )
-from market_scout.tool_taxonomy import classify_tool_name
 from market_scout.tools.governance import classify_llm_retryable_error
 
 import sys
 
 from market_scout.quality.deterministic import (
-    _COMPRESSED_FINDINGS_START_RE,
-    _COMPRESSED_HEADING_LINE_RE,
-    _COMPRESSED_TRUNCATION_MARKER,
-    _DELIVERABLE_SECTION_RE,
-    _PAYLOAD_IDENTITY_KEYS,
-    _PLAIN_TEXT_ERROR_FIELD_RE,
-    _QUALITY_EVIDENCE_FIELD_LIMITS,
-    _REGIONAL_COMPARISON_TABLE_HEADER_RE,
-    _TOOL_EXECUTION_FAILED_RE,
-    _URL_RE,
-    _bound_compressed_research,
     _bounded_evidence_records,
     _bounded_quality_payload,
     _bounded_tool_results,
-    _compressed_block_plan,
-    _content_text,
     _deterministic_follow_up_tasks,
     _evidence_optional_requirement_ids,
-    _evidence_quality_sort_key,
-    _evidence_source_host,
-    _evidence_source_identity,
-    _evidence_source_page,
-    _evidence_text_match_score,
-    _handoff_cited_urls,
-    _json_contains_error_signal,
-    _local_document_id,
-    _normalize_evidence_match_text,
     _owned_coverage_contract_projection,
-    _positional_head_tail,
-    _projected_evidence_identity,
     _quality_activity_dedupe_key,
     _resolve_coverage_contract,
     _source_scoped_tool_result_summaries,
-    count_traceable_sources,
     deterministic_handoff_checks,
     deterministic_tool_checks,
-    tool_result_content_has_error,
 )
 from market_scout.quality.protocol import (
     HANDOFF_EVALUATION_PROMPT,
@@ -107,15 +69,11 @@ from market_scout.quality.protocol import (
     NativeQualityRuntimeMissing,
     QualityInputBudgetExceeded,
     QualityProtocolError,
-    ResearchGap,
     TOOL_RESULT_EVALUATION_PROMPT,
     ToolResultAssessment,
-    _gap_protocol_errors,
     _handoff_protocol_errors,
-    _normalize_quality_payload,
     _protocol_errors_from_exception,
     _tool_protocol_errors,
-    _unwrap_single_key_schema_payload,
 )
 
 logger = logging.getLogger(__name__)
@@ -847,6 +805,26 @@ async def evaluate_subagent_handoff(
             procedure_list: Any = list[cast(Any, procedure_schema)]
             handoff_schema = create_model("ProceduralHandoffAssessment", __base__=HandoffAssessment,
                 procedure_checks=(procedure_list, Field(..., min_length=len(procedure_ids), max_length=len(procedure_ids))))
+        closed_documents_scope = (
+            use_v4_contract
+            and str(
+                ((payload.get("coverage_contract") or {}).get("source_selection") or {}).get("mode")
+                or ""
+            ) == "documents"
+        )
+        closed_documents_rule = (
+            "\nClosed document scope (source_selection.mode == 'documents'): external web search is "
+            "forbidden and only the selected internal documents may be used. When the included "
+            "document excerpts already cover the relevant section of a named entity and the handoff "
+            "transparently notes that a requested sub-metric or detail is not disclosed (or only "
+            "qualitatively stated) in those selected documents without fabricating values, treat "
+            "that bounded archive non-disclosure as a caveat (status='supported' with "
+            "accepted_with_caveats) rather than a factual gap demanding external retrieval or "
+            "repeated rereading of the same checked section. Still mark partial/unsupported if "
+            "relevant selected documents or sections were not checked, or if any claim is fabricated."
+            if closed_documents_scope
+            else ""
+        )
         result = await (
             evaluator or _gate_attr("_evaluate_json", _default_evaluate_json)
         )(
@@ -860,7 +838,7 @@ async def evaluate_subagent_handoff(
                     "Put missing mandatory facts in missing_information and factual gaps; only optional details belong in caveats."
                     + HANDOFF_EVIDENCE_COVERAGE_RULES
                     if reduce_decision else ""
-                )
+                ) + closed_documents_rule
                 if use_v4_contract
                 else HANDOFF_EVALUATION_PROMPT
             ),

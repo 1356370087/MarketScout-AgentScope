@@ -664,7 +664,7 @@ class Researcher:
                     completion.stop_reason = assessment["evaluator_error"]
                 elif assessment.get("evaluator_error") and not cfg.quality_evaluation_fail_open:
                     completion.stopped = True
-            if completion.requested:
+            if completion.requested and not completion.finished and not completion.stopped:
                 latest = observations.assessments[-1] if observations.assessments else None
                 ready = not cfg.quality_evaluation_enabled or (
                     latest and latest.get("accepted") and latest.get("decision") == "complete"
@@ -672,6 +672,27 @@ class Researcher:
                 )
                 if main:
                     ready = bool(main.source_proposals) or (ready and bool(observations.evidence))
+                if ready and main and not main.source_proposals and hasattr(main, "review_main_completion"):
+                    approved, rework_message = await main.review_main_completion(
+                        agent,
+                        assignment,
+                        contract,
+                        completion_summary,
+                        list(observations.evidence.values()),
+                        observations,
+                        completion,
+                    )
+                    if not approved:
+                        completion.requested = False
+                        completion.finished = False
+                        agent.state.context.append(
+                            UserMsg(
+                                "quality_gate",
+                                rework_message,
+                                metadata={"research_protected": True},
+                            )
+                        )
+                        return
                 completion.finished = bool(ready)
                 if not ready:
                     completion.requested = False

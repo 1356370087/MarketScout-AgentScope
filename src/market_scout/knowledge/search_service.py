@@ -304,10 +304,11 @@ class SearchResult:
     parent_context: str = ""
     ordinal: int = 0
     rerank_reason: str | None = None
+    neighbor_segments: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         """Return the finalized search payload for the response layer."""
-        return {
+        payload = {
             "segment_id": self.segment_id,
             "document_id": self.document_id,
             "generation_id": self.generation_id,
@@ -323,6 +324,9 @@ class SearchResult:
             "source_type": "knowledge_base",
             "source_uri": f"/documents/{self.document_id}?chunk={self.segment_id}",
         }
+        if self.neighbor_segments:
+            payload["neighbor_segments"] = list(self.neighbor_segments)
+        return payload
 
 
 async def _recall(
@@ -472,9 +476,9 @@ async def _search(request, query_id, execution):
         for row in recalled:
             key = str(row["id"])
             if key in fused:
-                fused[key]["score"] += float(row["score"])
+                fused[key]["score"] = float(fused[key]["score"]) + float(row["score"])
             else:
-                fused[key] = dict(row)
+                fused[key] = {**row, "score": float(row["score"])}
     candidates = sorted(fused.values(), key=lambda row: (-float(row["score"]), int(row.get("ordinal") or 0), str(row["id"])))
     diagnostics.fused_candidates = len(candidates)
 
@@ -580,7 +584,7 @@ async def _expand_context(results, parameters, diagnostics, owner_id):
             for direction in ("before", "after"):
                 operator, order = ("<", "DESC") if direction == "before" else (">", "ASC")
                 rows = await connection.fetch(
-                    f"""SELECT s.index_text FROM research_document_segments s
+                    f"""SELECT s.id, s.unit_id, s.locator, s.index_text FROM research_document_segments s
                     JOIN research_document_generations g ON g.id=s.generation_id
                     JOIN research_documents d ON d.id=g.document_id
                     WHERE s.generation_id=$1::uuid AND s.ordinal {operator} $2::int
@@ -592,6 +596,33 @@ async def _expand_context(results, parameters, diagnostics, owner_id):
                 text = "\n".join(str(row["index_text"]) for row in rows)
                 snippet = text[-room:] if direction == "before" and room else text[:room]
                 setattr(result, "context_" + direction, snippet)
+                if snippet:
+                    remaining_room = len(snippet)
+                    ordered_rows = list(reversed(rows)) if direction == "before" else list(rows)
+                    captured = []
+                    for row in ordered_rows:
+                        if remaining_room <= 0:
+                            break
+                        raw_text = str(row["index_text"]).strip()
+                        if not raw_text:
+                            continue
+                        piece = raw_text[-remaining_room:] if direction == "before" else raw_text[:remaining_room]
+                        remaining_room -= len(piece) + 1
+                        row_map = dict(row)
+                        if row_map.get("id") is not None:
+                            captured.append({
+                                "segment_id": str(row_map["id"]),
+                                "document_id": result.document_id,
+                                "generation_id": result.generation_id,
+                                "filename": result.filename,
+                                "unit_id": str(row_map["unit_id"]) if row_map.get("unit_id") else None,
+                                "locator": locator_dict(row_map.get("locator")),
+                                "text": piece,
+                                "direction": direction,
+                            })
+                    if direction == "before":
+                        captured.reverse()
+                    result.neighbor_segments.extend(captured)
                 room -= len(snippet)
                 total_room -= len(snippet)
     diagnostics.stage_timings_ms["context"] = (time.perf_counter() - started) * 1000

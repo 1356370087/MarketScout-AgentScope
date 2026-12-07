@@ -111,11 +111,76 @@ async def assess_handoff(
     return value
 
 
+def partial_verified_finding(finding: dict) -> dict | None:
+    """Return a strictly scoped copy of a rejected finding when the Judge
+    verified at least one owned requirement and deterministic checks passed
+    with zero unsupported claims or conflicts.
+    """
+    handoff = finding.get("assessment", {}).get("handoff", {})
+    if (
+        handoff.get("accepted") is True
+        or handoff.get("evaluation_status") != "evaluated"
+        or handoff.get("evaluator_error")
+        or not handoff.get("deterministic_checks", {}).get("passed")
+        or handoff.get("unsupported_claims")
+    ):
+        return None
+    gaps = handoff.get("gaps") or []
+    if any(
+        isinstance(gap, dict) and gap.get("kind") in {"conflict", "input_projection"}
+        for gap in gaps
+    ):
+        return None
+    coverage = handoff.get("requirement_coverage") or []
+    supported_reqs = [
+        row for row in coverage
+        if isinstance(row, dict)
+        and row.get("status") == "supported"
+        and row.get("evidence_ids")
+    ]
+    if not supported_reqs:
+        return None
+    verified_ids = {
+        str(eid)
+        for row in coverage
+        if isinstance(row, dict) and row.get("status") in {"supported", "partial"}
+        for eid in (row.get("evidence_ids") or ())
+        if str(eid)
+    }
+    registry = [
+        row for row in (finding.get("evidence_registry") or ())
+        if isinstance(row, dict) and str(row.get("evidence_id") or "") in verified_ids
+    ]
+    if not registry:
+        return None
+    retained_ids = {str(row["evidence_id"]) for row in registry}
+    verified_supported = [
+        str(row["requirement_id"])
+        for row in supported_reqs
+        if any(str(eid) in retained_ids for eid in (row.get("evidence_ids") or ()))
+    ]
+    if not verified_supported:
+        return None
+    return {
+        **finding,
+        "evidence_registry": registry,
+        "partial_verified_requirement_ids": sorted(set(verified_supported)),
+    }
+
+
 def admitted_findings(findings, config):
-    """Select only admitted handoffs for evidence-based report composition."""
+    """Select admitted handoffs plus strictly Judge-verified partial subsets."""
     if not quality_enforced(config):
         return findings
-    return [row for row in findings if row.get("assessment", {}).get("handoff", {}).get("accepted") is True]
+    selected = []
+    for row in findings:
+        if row.get("assessment", {}).get("handoff", {}).get("accepted") is True:
+            selected.append(row)
+            continue
+        partial = partial_verified_finding(row)
+        if partial is not None:
+            selected.append(partial)
+    return selected
 
 
 class NativeResearchQuality:
@@ -623,7 +688,8 @@ class NativeResearchQuality:
         for requirement in initial.requirement_coverage:
             if requirement.status != "supported":
                 gaps.append(requirement.requirement_id)
-                continue
+                if requirement.status != "partial":
+                    continue
             for eid in requirement.evidence_ids:
                 excerpt = records.get(eid, {}).get("supporting_excerpt")
                 if excerpt:
