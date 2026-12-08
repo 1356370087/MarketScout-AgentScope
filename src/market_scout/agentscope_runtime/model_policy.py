@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import asyncio
+from datetime import UTC, datetime
 import time
 from copy import deepcopy
 from dataclasses import asdict
@@ -185,14 +186,19 @@ class ModelCallPolicy:
                                 if asyncio.current_task().cancelling():
                                     raise asyncio.CancelledError()
                                 raise TimeoutError("model interrupted before response")
+                            ttft = time.monotonic() - start
+                            state["ttft_seconds"] = ttft
+                            state["completion_start_time"] = datetime.now(UTC).isoformat()
                             if breaker:
                                 await breaker.record_success(
-                                    permit, ttft_seconds=time.monotonic() - start
+                                    permit, ttft_seconds=ttft
                                 )
                             return result
                         stream = result
                         first = await anext(stream)
                     ttft = time.monotonic() - start
+                    state["ttft_seconds"] = ttft
+                    state["completion_start_time"] = datetime.now(UTC).isoformat()
                     if first.finished_reason == FinishedReason.INTERRUPTED:
                         if asyncio.current_task().cancelling():
                             raise asyncio.CancelledError()

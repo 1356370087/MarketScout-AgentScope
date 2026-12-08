@@ -41,12 +41,14 @@ class ResearchModels:
         from market_scout.agentscope_runtime.recovery import JournalMiddleware
         from market_scout.agentscope_runtime.telemetry import NativeTelemetryMiddleware
 
-        maximum = self.factory.descriptor(role)["max_output_tokens"]
+        descriptor = self.factory.descriptor(role)
+        maximum = descriptor["max_output_tokens"]
         return [
             NativeTelemetryMiddleware(self.recovery, role),
             JournalMiddleware(
                 self.recovery, role, maximum, self.pricing(role),
                 account_attempts=getattr(self.factory, "accounts_physical_attempts", False),
+                model_name=descriptor["model"],
             ),
             policy,
         ]
@@ -54,14 +56,22 @@ class ResearchModels:
     @staticmethod
     def _attach_attempt_summary(response, policy_state):
         """把本次逻辑调用的物理尝试记账附到响应元数据，供 SQL 结算读取。"""
-        if policy_state.get("physical_attempts") is None:
+        if (
+            policy_state.get("physical_attempts") is None
+            and policy_state.get("ttft_seconds") is None
+        ):
             return
         metadata = getattr(response, "metadata", None)
         if isinstance(metadata, dict):
-            metadata["model_attempts"] = {
+            summary = {
                 "physical_attempts": policy_state.get("physical_attempts") or 0,
                 "attempt_failures": policy_state.get("attempt_failures") or [],
             }
+            if policy_state.get("ttft_seconds") is not None:
+                summary["ttft_seconds"] = policy_state["ttft_seconds"]
+            if policy_state.get("completion_start_time"):
+                summary["completion_start_time"] = policy_state["completion_start_time"]
+            metadata["model_attempts"] = summary
 
     async def context_summary(self, role, model, messages, schema, *, operation_key=None):
         """Account and replay the SDK's direct structured summary model call."""
@@ -108,12 +118,14 @@ class ResearchModels:
 
         if not self.recovery:
             return await call()
+        descriptor = self.factory.descriptor(role)
         return await self.recovery.model(
             role, messages, call, schema=schema, operation_key=operation_key,
             request_details={"purpose": "context_summary"},
-            max_tokens=self.factory.descriptor(role)["max_output_tokens"],
+            max_tokens=descriptor["max_output_tokens"],
             pricing=self.pricing(role),
             account_attempts=getattr(self.factory, "accounts_physical_attempts", False),
+            model_name=descriptor["model"],
         )
 
     def _call_task_id(self, state, *, structured=False):
@@ -143,16 +155,18 @@ class ResearchModels:
             self._attach_attempt_summary(response, state)
             return response
 
+        descriptor = self.factory.descriptor(role)
         response = (
             await self.recovery.model(
                 role,
                 messages,
                 call,
                 schema=schema,
-                max_tokens=self.factory.descriptor(role)["max_output_tokens"],
+                max_tokens=descriptor["max_output_tokens"],
                 pricing=self.pricing(role),
                 account_attempts=getattr(self.factory, "accounts_physical_attempts", False),
                 operation_key=operation_key,
+                model_name=descriptor["model"],
             )
             if self.recovery
             else await call()
@@ -175,14 +189,16 @@ class ResearchModels:
             self._attach_attempt_summary(response, state.get("route", {}))
             return response
 
+        descriptor = self.factory.descriptor(role)
         response = (
             await self.recovery.model(
                 role,
                 [UserMsg("user", prompt)],
                 call,
-                max_tokens=self.factory.descriptor(role)["max_output_tokens"],
+                max_tokens=descriptor["max_output_tokens"],
                 pricing=self.pricing(role),
                 account_attempts=getattr(self.factory, "accounts_physical_attempts", False),
+                model_name=descriptor["model"],
             )
             if self.recovery
             else await call()

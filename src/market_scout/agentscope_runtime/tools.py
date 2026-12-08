@@ -268,9 +268,16 @@ class GovernedTool(ToolBase):
                     base_delay=self.owner.retry_delay,
                     recorder=trace,
                 )
+            queue_ms = max(0, int((started_at - queued_at) * 1000))
             result = (
                 await self.owner.journal.tool(
-                    tool, identity.call_id, kwargs, execute, bill=not remote
+                    tool,
+                    identity.call_id,
+                    kwargs,
+                    execute,
+                    bill=not remote,
+                    agent_role=self.owner.role.value,
+                    queue_ms=queue_ms,
                 )
                 if self.owner.journal
                 else await execute()

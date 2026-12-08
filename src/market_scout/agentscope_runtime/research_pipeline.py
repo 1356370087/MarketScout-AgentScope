@@ -179,6 +179,9 @@ class ResearchPipeline:
             state.status = "cancelled" if action == "cancel" else "ready"
             # Keep the stage/revision and all report operation keys unchanged.
             await self._commit(state)
+            from market_scout.agentscope_runtime.telemetry import record_hitl_score
+
+            record_hitl_score(state.run_id, decision_id, pending.stage, action)
             return
         if extension_seconds is not None:
             raise ValueError("time decision requires a pending report time request")
@@ -203,6 +206,14 @@ class ResearchPipeline:
             if action != "cancel":
                 state.status = "waiting" if state.approvals else "ready"
             await self._commit(state)
+            from market_scout.agentscope_runtime.telemetry import record_hitl_score
+
+            record_hitl_score(
+                state.run_id,
+                decision_id,
+                f"approval_{approval.get('kind', 'operation')}",
+                action,
+            )
             return
         if action == "deny":
             raise ValueError("deny requires a pending report time or cost request")
@@ -218,6 +229,9 @@ class ResearchPipeline:
             state.pending, state.status, state.inflight = None, "ready", None
             state.revision_count += 1
             await self._commit(state)
+            from market_scout.agentscope_runtime.telemetry import record_hitl_score
+
+            record_hitl_score(state.run_id, decision_id, "context_conflict", action)
             return
         if action == "answer" and pending.stage != "clarify_with_user":
             raise ValueError("answer is only valid for clarification")
@@ -279,6 +293,9 @@ class ResearchPipeline:
                 state.completed.append(pending.stage)
             state.status = "ready"
         await self._commit(state)
+        from market_scout.agentscope_runtime.telemetry import record_hitl_score
+
+        record_hitl_score(state.run_id, decision_id, pending.stage, action)
 
     def _pending_event(self):
         pending = self.state.pending
@@ -296,7 +313,86 @@ class ResearchPipeline:
             metadata={"research_stage": pending.stage, "run_id": self.state.run_id},
         )
 
+    def _start_run_span(self):
+        from opentelemetry import trace as otel_trace
+        from market_scout.agentscope_runtime.telemetry import (
+            _set_langfuse_metadata,
+            start_span,
+        )
+
+        if not self.recovery:
+            return otel_trace.INVALID_SPAN
+        cfg_contract = (
+            self.state.application.get("configuration", {})
+            .get("contract", {})
+            .get("configurable", {})
+        )
+        strategy = cfg_contract.get("research_execution_strategy") or (
+            "teams"
+            if cfg_contract.get("enable_async_research")
+            and cfg_contract.get("async_research_mode") == "teams"
+            else "adaptive"
+        )
+        mode = (
+            "gateway"
+            if getattr(self.recovery, "model_accounting", None) == "gateway"
+            else "host"
+        )
+        resumed = bool(self.state.completed or self.state.decisions)
+        run_tags = ["engine:native", f"strategy:{strategy}", f"mode:{mode}"]
+        if resumed:
+            run_tags.append("resumed:true")
+        root = start_span(
+            "research.run",
+            run_id=self.state.run_id,
+            task_id="pipeline",
+            role="pipeline",
+            user_id=getattr(getattr(self.recovery, "lease", None), "user_id", None),
+            attributes={
+                "langfuse.trace.name": "marketscout.research",
+                "langfuse.internal.as_root": True,
+                "langfuse.trace.tags": run_tags,
+            },
+        )
+        _set_langfuse_metadata(
+            root,
+            {
+                "run_id": self.state.run_id,
+                "engine": "native",
+                "strategy": strategy,
+                "mode": mode,
+                "resumed": resumed,
+            },
+            scope="trace",
+        )
+        return root
+
     async def reply_stream(self, inputs=None):
+        from contextlib import aclosing
+        from market_scout.agentscope_runtime.telemetry import _set_span_error
+
+        root_span = self._start_run_span()
+        try:
+            async with aclosing(self._reply_stream(inputs, root_span)) as stream:
+                async for event in stream:
+                    yield event
+        except asyncio.CancelledError:
+            _set_span_error(root_span, "CancelledError", level="WARNING")
+            raise
+        except BaseException as exc:
+            _set_span_error(root_span, type(exc).__name__)
+            raise
+        finally:
+            root_span.set_attribute("marketscout.run_status", self.state.status)
+            root_span.set_attribute(
+                "marketscout.completed_stages", len(self.state.completed)
+            )
+            root_span.set_attribute(
+                "marketscout.revision_count", self.state.revision_count
+            )
+            root_span.end()
+
+    async def _reply_stream(self, inputs, root_span):
         async with self._lock:
             if isinstance(inputs, UserInterruptEvent):
                 if inputs.reply_id != self.state.reply_id:
@@ -413,7 +509,18 @@ class ResearchPipeline:
                 await self._commit(started)
                 working = self.state.model_copy(deep=True)
                 try:
-                    pending = await self.stages.execute(stage, working)
+                    from opentelemetry import context as otel_context, trace as otel_trace
+
+                    otel_token = (
+                        otel_context.attach(otel_trace.set_span_in_context(root_span))
+                        if root_span is not otel_trace.INVALID_SPAN
+                        else None
+                    )
+                    try:
+                        pending = await self.stages.execute(stage, working)
+                    finally:
+                        if otel_token is not None:
+                            otel_context.detach(otel_token)
                     working.inflight = None
                     if pending:
                         working.pending, working.status = pending, "waiting"

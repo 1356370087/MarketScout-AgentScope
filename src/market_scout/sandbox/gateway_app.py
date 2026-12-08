@@ -133,6 +133,12 @@ def create_gateway_app(
                 await close_embedding_clients()
             finally:
                 await close_document_pool()
+            from market_scout.agentscope_runtime.telemetry import (
+                shutdown as shutdown_telemetry,
+            )
+
+            with suppress(Exception):
+                await asyncio.to_thread(shutdown_telemetry)
 
     app = FastAPI(
         title="MarketScout Sandbox Gateway",
@@ -189,6 +195,7 @@ def create_gateway_app(
             default=None,
             alias="X-Sandbox-Fence-Token",
         ),
+        traceparent: str | None = Header(default=None, alias="traceparent"),
     ) -> GatewayModelOutcomeV2:
         """Complete one governed Wire V2 model request."""
         try:
@@ -213,7 +220,35 @@ def create_gateway_app(
             raise HTTPException(status_code=401, detail=str(exc)) from exc
         if http_request.url.path == "/v2/models/lookup":
             return await runtime.lookup_model_operation_v2(request, context)
-        return await runtime.invoke_model_operation_v2(request, context)
+        from market_scout.agentscope_runtime.telemetry import (
+            _set_span_error,
+            gateway_span,
+        )
+
+        with gateway_span(
+            "model",
+            run_id=request.run_id,
+            task_id=request.task_id,
+            role=request.role,
+            traceparent=traceparent,
+            model=request.model,
+        ) as span:
+            outcome = await runtime.invoke_model_operation_v2(request, context)
+            if outcome.served_model:
+                span.set_attribute("gen_ai.response.model", outcome.served_model)
+            if outcome.provider:
+                span.set_attribute("gen_ai.provider.name", outcome.provider)
+            if outcome.usage.get("input_tokens") is not None:
+                span.set_attribute(
+                    "gen_ai.usage.input_tokens", outcome.usage["input_tokens"]
+                )
+            if outcome.usage.get("output_tokens") is not None:
+                span.set_attribute(
+                    "gen_ai.usage.output_tokens", outcome.usage["output_tokens"]
+                )
+            if outcome.status != "completed":
+                _set_span_error(span, outcome.error_code or outcome.status)
+            return outcome
 
 
 
@@ -244,6 +279,7 @@ def create_gateway_app(
         authorization: str = Header(default="", alias="Authorization"),
         timestamp: float = Header(alias="X-Sandbox-Timestamp"),
         nonce: str = Header(alias="X-Sandbox-Nonce"),
+        traceparent: str | None = Header(default=None, alias="traceparent"),
     ) -> GatewayToolOutcomeV1:
         try:
             _claims, context = runtime.authorize_task(
@@ -254,7 +290,28 @@ def create_gateway_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
-        return await runtime.invoke_tool(request, context)
+        from market_scout.agentscope_runtime.telemetry import (
+            _set_span_error,
+            gateway_span,
+        )
+
+        with gateway_span(
+            "tool",
+            run_id=request.run_id,
+            task_id=request.task_id,
+            role=request.role,
+            traceparent=traceparent,
+            tool_name=request.tool_name,
+        ) as span:
+            outcome = await runtime.invoke_tool(request, context)
+            if outcome.status == "failed" or outcome.error:
+                err_type = (
+                    outcome.error.get("error_type")
+                    if isinstance(outcome.error, dict)
+                    else None
+                )
+                _set_span_error(span, str(err_type or "gateway_tool_failed"))
+            return outcome
 
     @app.post("/v1/tools/lookup", response_model=GatewayToolOutcomeV1 | None)
     async def lookup_tool(

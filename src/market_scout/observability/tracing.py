@@ -20,7 +20,6 @@ from market_scout.budgets import BudgetGate
 from market_scout.config_types import RuntimeConfig
 from market_scout.configuration import Configuration
 from market_scout.observability.telemetry import (
-    create_langfuse_sink,
     get_otel_sink,
     get_prometheus_metrics,
     monotonic_time,
@@ -46,11 +45,6 @@ _current_span_ctx: contextvars.ContextVar["SpanContext | NoopSpanContext | None"
 _stores: dict[str, "SQLiteTraceStore"] = {}
 
 _stores_lock = threading.Lock()
-
-_current_langfuse_span_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
-    "open_deep_research_langfuse_span_id",
-    default=None,
-)
 
 
 def _now() -> float:
@@ -115,15 +109,14 @@ def bind_span_context(
     langfuse_parent_span_id: str | None = None,
 ):
     """Explicitly bind trace context for background and cross-boundary work."""
+    del langfuse_parent_span_id
     run_token = _current_run_id.set(run_id)
     span_token = _current_span_id.set(parent_span_id)
-    langfuse_token = _current_langfuse_span_id.set(langfuse_parent_span_id)
     ctx_token = _current_span_ctx.set(None)
     try:
         yield
     finally:
         _current_span_ctx.reset(ctx_token)
-        _current_langfuse_span_id.reset(langfuse_token)
         _current_span_id.reset(span_token)
         _current_run_id.reset(run_token)
 
@@ -1782,7 +1775,6 @@ class SpanContext:
         input_preview: str | None,
         provider: str | None,
         model: str | None,
-        langfuse_parent_span_id: str | None,
     ):
         self.recorder = recorder
         self.span_id = span_id
@@ -1795,8 +1787,6 @@ class SpanContext:
         self.input_preview = input_preview
         self.provider = provider
         self.model = model
-        self.langfuse_parent_span_id = langfuse_parent_span_id
-        self.langfuse_observation_id: str | None = None
         self.usage = TokenUsage()
         self.output_preview: str | None = None
         self.retry_count: int = 0
@@ -1805,14 +1795,12 @@ class SpanContext:
         self.final_status: str | None = None
         self.error_message: str | None = None
         self.started_monotonic = monotonic_time()
-        self.langfuse_bridge: Any = None
         self.otel_bridge: Any = None
         self._run_token: contextvars.Token[str | None] | None = None
         self._span_token: contextvars.Token[str | None] | None = None
         self._span_ctx_token: (
             contextvars.Token["SpanContext | NoopSpanContext | None"] | None
         ) = None
-        self._langfuse_span_token: contextvars.Token[str | None] | None = None
 
     def __enter__(self) -> "SpanContext":
         if self.recorder.store is not None:
@@ -1836,17 +1824,6 @@ class SpanContext:
             self.otel_bridge = self.recorder._safe(self.recorder.otel.span, self)
             if self.otel_bridge is not None:
                 self.recorder._safe(self.otel_bridge.enter)
-        if self.recorder.langfuse is not None and not self.attributes.get(
-            "langfuse_callback_managed", False
-        ):
-            self.langfuse_bridge = self.recorder._safe(
-                self.recorder.langfuse.span, self
-            )
-            if self.langfuse_bridge is not None:
-                self.recorder._safe(self.langfuse_bridge.enter)
-        self._langfuse_span_token = _current_langfuse_span_id.set(
-            self.langfuse_observation_id
-        )
         return self
 
     def __exit__(self, exc_type: Any, exc: BaseException | None, _tb: Any) -> None:
@@ -1877,20 +1854,10 @@ class SpanContext:
                 status,
                 duration_seconds,
             )
-        if self.langfuse_bridge is not None:
-            self.recorder._safe(self.langfuse_bridge.exit, exc_type, exc, _tb)
         if self.otel_bridge is not None:
             self.recorder._safe(self.otel_bridge.exit, exc_type, exc, _tb)
-        if (
-            self.kind == "run"
-            and self.recorder.langfuse is not None
-            and self.recorder.configuration.langfuse_flush_on_run_end
-        ):
-            self.recorder._safe(self.recorder.langfuse.flush)
         if self._span_ctx_token is not None:
             _current_span_ctx.reset(self._span_ctx_token)
-        if self._langfuse_span_token is not None:
-            _current_langfuse_span_id.reset(self._langfuse_span_token)
         if self._span_token is not None:
             _current_span_id.reset(self._span_token)
         if self._run_token is not None:
@@ -1966,15 +1933,8 @@ class SpanContext:
         self, name: str, value: float | str | bool, comment: str | None = None
     ) -> None:
         """Record a quality/business score locally and in configured sinks."""
+        del comment
         self.attributes.setdefault("scores", {})[name] = value
-        if self.recorder.langfuse is not None:
-            self.recorder._safe(
-                self.recorder.langfuse.score,
-                self,
-                name,
-                value,
-                comment,
-            )
         if self.recorder.prometheus is not None:
             self.recorder._safe(
                 self.recorder.prometheus.observe_score,
@@ -2090,13 +2050,11 @@ class TraceRecorder:
             )
             else None
         )
-        self.langfuse = create_langfuse_sink(self.configuration, self.config)
         self.otel = get_otel_sink(self.configuration)
         self.prometheus = get_prometheus_metrics(self.configuration)
         self.enabled = any(
             (
                 self.store is not None,
-                self.langfuse is not None,
                 self.otel is not None,
                 self.prometheus is not None,
             )
@@ -2338,7 +2296,6 @@ class TraceRecorder:
         resolved_parent = (
             parent_span_id if parent_span_id is not None else _current_span_id.get()
         )
-        resolved_langfuse_parent = _current_langfuse_span_id.get()
         preview = None
         if (
             self.configuration.observability_enabled
@@ -2366,7 +2323,6 @@ class TraceRecorder:
             input_preview=preview,
             provider=provider,
             model=model,
-            langfuse_parent_span_id=resolved_langfuse_parent,
         )
 
 

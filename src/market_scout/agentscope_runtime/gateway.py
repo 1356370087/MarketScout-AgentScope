@@ -225,9 +225,15 @@ class SandboxChatModel(ChatModelBase):
         return outcome
 
     def _headers(self, request):
+        from market_scout.agentscope_runtime.telemetry import current_traceparent
+
         binding = self._binding
         timestamp, nonce = time.time(), secrets.token_urlsafe(24)
-        headers = {"X-Sandbox-Timestamp": str(timestamp), "X-Sandbox-Nonce": nonce}
+        headers = {
+            "X-Sandbox-Timestamp": str(timestamp),
+            "X-Sandbox-Nonce": nonce,
+            "traceparent": current_traceparent(request.run_id),
+        }
         if isinstance(binding, SandboxServiceBinding):
             from market_scout.sandbox.crypto import sign_payload
 
@@ -274,7 +280,11 @@ class SandboxChatModel(ChatModelBase):
             "provider_finish_reason": outcome.finish_reason,
             "requested_model": outcome.requested_model,
             "served_model": outcome.served_model,
+            "provider": outcome.provider,
+            "deployment_id": outcome.deployment_id,
             "response_cost_usd": outcome.response_cost_usd,
+            "logical_retry_count": outcome.logical_retry_count,
+            "latency_ms": outcome.latency_ms,
             "raw_usage": outcome.usage,
             "retry_owner": "gateway",
         }

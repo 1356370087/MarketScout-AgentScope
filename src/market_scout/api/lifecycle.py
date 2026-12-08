@@ -439,6 +439,12 @@ class ApplicationLifecycle:
                 if native_service is not None:
                     await native_service.native_aclose()
                     self.set_native_service(None)
+                from market_scout.agentscope_runtime.telemetry import (
+                    shutdown as shutdown_telemetry,
+                )
+
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(shutdown_telemetry)
                 if self.leader_lock is not None:
                     await self.leader_lock.aclose()
                     self.leader_lock = None

@@ -98,7 +98,7 @@ class ObservabilityAndMemoryConfigurationMixin(BaseModel):
             "x_oap_ui_config": {
                 "type": "boolean",
                 "default": False,
-                "description": "Mirror TraceRecorder runs/spans to Langfuse.",
+                "description": "Export content-free native AgentScope OTLP v4 traces and idempotent scores to Langfuse.",
             }
         },
     )
@@ -117,14 +117,17 @@ class ObservabilityAndMemoryConfigurationMixin(BaseModel):
 
     langfuse_flush_on_run_end: bool = Field(
         default=False,
-        description="Synchronously flush Langfuse after every run (useful for short-lived jobs).",
+        description=(
+            "Legacy compatibility flag; the native runtime always flushes buffered OTLP spans "
+            "and scores when a run context exits and on process shutdown."
+        ),
     )
 
     langfuse_langchain_callback_enabled: bool = Field(
         default=False,
         description=(
-            "Attach Langfuse's LangChain CallbackHandler to model calls as supplemental "
-            "instrumentation. Disabled by default because TraceRecorder already records generations."
+            "Deprecated compatibility field retained for historical configs; the native "
+            "AgentScope runtime exports via OTLP/HTTP v4 and never uses LangChain callbacks."
         ),
     )
 

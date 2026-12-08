@@ -176,6 +176,37 @@ only flip it after reviewing the privacy implications.
 To export app-side spans through the same collector set `OTEL_ENABLED=true`
 and `OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318`.
 
+### Langfuse tracing & scores (native OTLP v4)
+
+The native AgentScope runtime exports content-free spans directly to Langfuse
+(`/api/public/otel/v1/traces` with `x-langfuse-ingestion-version: 4`) and sends
+idempotent quality, report, and HITL scores to `/api/public/scores`:
+
+```dotenv
+OBSERVABILITY_ENABLED=true
+LANGFUSE_ENABLED=true
+LANGFUSE_BASE_URL=https://cloud.langfuse.com
+LANGFUSE_PUBLIC_KEY=pk-lf-REPLACE_ME
+LANGFUSE_SECRET_KEY=sk-lf-REPLACE_ME
+LANGFUSE_ENVIRONMENT=production
+LANGFUSE_RELEASE=v1.0.0
+LANGFUSE_SAMPLE_RATE=1.0
+```
+
+- Every run derives a deterministic 128-bit trace ID (`sha256(run_id)[:32]`) so
+  HITL pauses/resumes, Sandbox Gateway calls, LiteLLM gateway spans, and team
+  worker containers share one unified trace tree (`research.run -> stage.* ->
+  agent.reply -> native.model:* / native.tool:*`).
+- Prompts, model responses, tool arguments, and raw exception messages are
+  never exported. Model observations report model/provider names, token &
+  cache/reasoning usage details, cost details, TTFT, finish reasons, and retry
+  counts; tool and soft-failed model observations propagate deterministic error
+  codes.
+- Configuration changes published in the platform database refresh the native
+  exporter dynamically without restarting the API. OTLP and score export
+  failures increment `open_deep_research_observability_export_errors_total`
+  (`component="langfuse"` or `"otel"`).
+
 Security note: LiteLLM's `/metrics` endpoint is unauthenticated. Keep the
 4000 host port unmapped in untrusted networks (compose maps it only for the
 offline-evaluation workflow).

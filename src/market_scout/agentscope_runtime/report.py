@@ -246,6 +246,14 @@ class NativeReportWriter:
                     if url in cited and url not in row["cited_source_urls"]:
                         row["cited_source_urls"].append(url)
             snapshot.report_product["provider_contribution"] = contribution
+            from market_scout.agentscope_runtime.telemetry import record_report_scores
+
+            record_report_scores(
+                snapshot.run_id,
+                snapshot.revision_count,
+                snapshot.agent_states.get("report_metrics") or {},
+                snapshot.report_product,
+            )
             return update["final_report"]
         finally:
             native_report.reset(token)
@@ -467,6 +475,7 @@ class _ReportRun:
                     schema=schema,
                     max_tokens=descriptor["max_output_tokens"],
                     pricing=self.models.pricing(role),
+                    model_name=descriptor["model"],
                 )
                 if recovery
                 else await call()

@@ -256,7 +256,7 @@
   },
   "langfuse_langchain_callback_enabled": {
     "group": "observability",
-    "target": "原生 TracingMiddleware 的 Langfuse 导出开关别名",
+    "target": "已弃用兼容字段（原生运行时通过 OTLP/HTTP v4 导出，不使用 LangChain callback）",
     "handling": "兼容别名"
   },
   "otel_enabled": {

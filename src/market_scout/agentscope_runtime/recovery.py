@@ -101,11 +101,18 @@ def _usage_details(response, agent):
         route = (getattr(agent.state, "middle_context", None) or {}).get(
             "model_route"
         )
-        if isinstance(route, dict) and route.get("physical_attempts") is not None:
+        if isinstance(route, dict) and (
+            route.get("physical_attempts") is not None
+            or route.get("ttft_seconds") is not None
+        ):
             attempts = {
                 "physical_attempts": route.get("physical_attempts"),
                 "attempt_failures": route.get("attempt_failures") or [],
             }
+            if route.get("ttft_seconds") is not None:
+                attempts["ttft_seconds"] = route["ttft_seconds"]
+            if route.get("completion_start_time"):
+                attempts["completion_start_time"] = route["completion_start_time"]
     if attempts:
         details.update(attempts)
     return details or None
@@ -223,6 +230,7 @@ class RecoverySession:
         reserve=None,
         actual=None,
         observation=None,
+        telemetry_meta=None,
     ):
         key = key or self.key(kind)
         if self.problem:
@@ -255,14 +263,25 @@ class RecoverySession:
             if record["replayed"]:
                 return record["result"]
             await self.hit("operation_planned")
-            from market_scout.agentscope_runtime.telemetry import operation_span
-            with operation_span(kind, self, payload.get("role") if isinstance(payload, dict) else None) as span:
+            from market_scout.agentscope_runtime.telemetry import (
+                finalize_operation_span,
+                operation_span,
+            )
+
+            obs = observation or {}
+            span_role = (
+                obs.get("agent_role")
+                or (payload.get("role") if isinstance(payload, dict) else None)
+            )
+            span_tool = (
+                obs.get("tool_name")
+                or (payload.get("name") if kind == "tool" and isinstance(payload, dict) else None)
+            )
+            with operation_span(
+                kind, self, span_role, tool_name=span_tool, meta=telemetry_meta
+            ) as span:
                 result = await call()
-                if isinstance(result, dict):
-                    usage = (result.get("response") or {}).get("usage") or {}
-                    for dimension in ("input_tokens", "output_tokens"):
-                        if usage.get(dimension) is not None:
-                            span.set_attribute("gen_ai.usage." + dimension, usage[dimension])
+                finalize_operation_span(span, kind, result, meta=telemetry_meta)
             await self.hit("effect_returned")
             await self.store.commit_operation(
                 self.lease, key, result, actual=actual(result) if actual else None
@@ -304,6 +323,7 @@ class RecoverySession:
         agent=None,
         account_attempts=False,
         operation_key=None,
+        model_name=None,
     ):
         key = operation_key or self.key("model:" + role)
         if agent is not None:
@@ -468,6 +488,26 @@ class RecoverySession:
                 )
             return actual
 
+        from market_scout.agentscope_runtime.runtime_limits import call_context
+
+        ctx_purpose = call_context.get().get("purpose")
+        resolved_purpose = (
+            (request_details or {}).get("purpose")
+            or (
+                ctx_purpose
+                if ctx_purpose and not str(ctx_purpose).startswith("tool:")
+                else None
+            )
+            or role
+        )
+        telemetry_meta = {
+            "requested_model": model_name,
+            "pricing": pricing,
+            "max_tokens": max_tokens,
+            "temperature": (request_details or {}).get("temperature"),
+            "structured": schema is not None,
+            "purpose": resolved_purpose,
+        }
         result = await self.operation(
             "model:" + role,
             payload,
@@ -476,6 +516,7 @@ class RecoverySession:
             replay_safe=self.model_accounting == "gateway" or account_attempts,
             reserve=reserve if self.model_accounting == "local" and not account_attempts else {},
             actual=settle,
+            telemetry_meta=telemetry_meta,
         )
         if result.get("codec") == "agentscope-invalid-judge-v1":
             raise ModelOutputProtocolError(result["error"])
@@ -493,7 +534,7 @@ class RecoverySession:
             agent.state = AgentState.model_validate(result["agent_state"])
         return response_load(result["response"], structured=schema is not None)
 
-    async def tool(self, tool, call_id, arguments, handler, *, bill=True):
+    async def tool(self, tool, call_id, arguments, handler, *, bill=True, agent_role=None, queue_ms=None):
         key = f"{self.stage.get()}:{self.task_id.get()}:tool:{call_id}"
         rejected_before_execution = {
             "permission_denied",
@@ -584,6 +625,19 @@ class RecoverySession:
                 actual["fetch_calls"] = max(0, int(physical) - int(metadata.get("transport_failed_fetches", 0)))
             return actual
 
+        obs: dict = {"tool_name": tool.name}
+        if agent_role:
+            obs["agent_role"] = agent_role
+        if self.snapshot.application.get("evaluation_capture"):
+            obs["evaluation_request"] = {
+                "name": tool.name,
+                "args": arguments,
+                "id": call_id,
+                "effect": tool.effect.value,
+                "execution_zone": tool.execution_zone.value,
+            }
+        execution_zone = getattr(tool, "execution_zone", None)
+        effect = getattr(tool, "effect", None)
         value = await self.operation(
             "tool",
             {"name": tool.name, "arguments": arguments},
@@ -592,9 +646,16 @@ class RecoverySession:
             replay_safe=safe,
             reserve=reserve,
             actual=settle,
-            observation={"evaluation_request": {"name": tool.name, "args": arguments,
-                         "id": call_id, "effect": tool.effect.value,
-                         "execution_zone": tool.execution_zone.value}} if self.snapshot.application.get("evaluation_capture") else None,
+            observation=obs,
+            telemetry_meta={
+                "execution_zone": (
+                    execution_zone.value
+                    if hasattr(execution_zone, "value")
+                    else execution_zone
+                ),
+                "effect": effect.value if hasattr(effect, "value") else effect,
+                "queue_ms": queue_ms,
+            },
         )
         return GovernedToolCallResult(
             ToolOutcomeMessage(**value["message"]),
@@ -678,10 +739,20 @@ class RecoverySession:
 
 
 class JournalMiddleware(MiddlewareBase):
-    def __init__(self, session, role, max_tokens, pricing=None, *, account_attempts=False):
+    def __init__(
+        self,
+        session,
+        role,
+        max_tokens,
+        pricing=None,
+        *,
+        account_attempts=False,
+        model_name=None,
+    ):
         self.session, self.role, self.max_tokens = session, role, max_tokens
         self.pricing = pricing
         self.account_attempts = account_attempts
+        self.model_name = model_name
 
     async def on_model_call(self, agent, input_kwargs, next_handler):
         return await self.session.model(
@@ -697,6 +768,7 @@ class JournalMiddleware(MiddlewareBase):
             },
             agent=agent,
             account_attempts=self.account_attempts,
+            model_name=self.model_name,
         )
 
 
@@ -727,13 +799,19 @@ class RecoveryStages:
                 if not stopping.is_set():
                     current.cancel()
 
+        from market_scout.agentscope_runtime.telemetry import stage_span
+
         heartbeat = asyncio.create_task(renew())
         try:
-            with self.session.scope(stage, state.revision_count):
+            with (
+                self.session.scope(stage, state.revision_count),
+                stage_span(stage, self.session, revision=state.revision_count) as stage_otel,
+            ):
                 from .execution_budget import REPORT_BUDGET_DECLINE_REASON
                 if stage == "memory_extract_and_write" and state.completion_outcome.get("reason") in {
                     "deadline_exceeded", REPORT_BUDGET_DECLINE_REASON,
                 }:
+                    stage_otel.set_attribute("marketscout.stage_outcome", "skipped")
                     return None
                 external_effect = (
                     stage == "memory_extract_and_write"
@@ -766,6 +844,10 @@ class RecoveryStages:
                     result = await self.inner.execute(stage, state)
                 if self.session.problem:
                     raise self.session.problem
+                stage_otel.set_attribute(
+                    "marketscout.stage_outcome",
+                    "pending_decision" if result is not None else "completed",
+                )
         except asyncio.CancelledError:
             if failure:
                 raise failure[0]

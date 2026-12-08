@@ -86,6 +86,7 @@ class TeamRequest(BaseModel):
     task_id: str
     stop: bool = False
     allow_start: bool = True
+    traceparent: str | None = Field(default=None, max_length=128)
     service_timestamp: float
     service_nonce: str = Field(min_length=16, max_length=256)
     service_signature: str
@@ -146,10 +147,19 @@ def install_team_routes(app, runtime):
         if not env_file.is_file():
             raise ValueError("team_worker_environment_missing")
         environment = dict(dotenv_values(env_file))
-        environment["AS_TEAM_EXECUTION"] = json.dumps(
-            {"lease": lease, **({"member_id": request.task_id.removeprefix("member:")}
-                if request.task_id.startswith("member:") else {"task_id": request.task_id})}
-        )
+        from market_scout.agentscope_runtime.telemetry import is_valid_traceparent
+
+        execution_payload = {
+            "lease": lease,
+            **(
+                {"member_id": request.task_id.removeprefix("member:")}
+                if request.task_id.startswith("member:")
+                else {"task_id": request.task_id}
+            ),
+        }
+        if is_valid_traceparent(request.traceparent):
+            execution_payload["traceparent"] = request.traceparent.strip().lower()
+        environment["AS_TEAM_EXECUTION"] = json.dumps(execution_payload)
         mounts = [
             Mount(**item)
             for item in json.loads(config_environment.get("AS_TEAM_CONTROLLER_MOUNTS", "[]"))
@@ -204,12 +214,15 @@ class ControllerTeamLauncher:
         self.max_restarts = max_restarts
 
     async def _request(self, lease, task_id, *, stop=False, allow_start=True):
+        from market_scout.agentscope_runtime.telemetry import current_traceparent
+
         request = TeamRequest(
             deployment_id=self.client.bundle.deployment_id,
             lease=asdict(lease),
             task_id=task_id,
             stop=stop,
             allow_start=allow_start,
+            traceparent=None if stop else current_traceparent(lease.run_id),
             service_timestamp=time.time(),
             service_nonce=secrets.token_urlsafe(24),
             service_signature="pending",

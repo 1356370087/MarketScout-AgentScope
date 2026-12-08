@@ -86,13 +86,17 @@ async def _call_gateway(
     task_token = task_token.get_secret_value() if task_token is not None else config_environment.get("SANDBOX_TASK_TOKEN", "")
     if not gateway_url or not task_token:
         raise RuntimeError("sandbox_gateway_not_configured")
+    request = _request_for(tool, input, context)
+    from market_scout.agentscope_runtime.telemetry import current_traceparent
+
+    traceparent = current_traceparent(request.run_id)
+
     def headers():
         return {"Authorization": f"Bearer {task_token}",
                 "Content-Type": "application/json",
                 "X-Sandbox-Timestamp": str(time.time()),
-                "X-Sandbox-Nonce": secrets.token_urlsafe(24)}
-
-    request = _request_for(tool, input, context)
+                "X-Sandbox-Nonce": secrets.token_urlsafe(24),
+                "traceparent": traceparent}
     async with httpx.AsyncClient(base_url=gateway_url, timeout=None) as client:
         try:
             response = await client.post(path, content=request.model_dump_json(), headers=headers())

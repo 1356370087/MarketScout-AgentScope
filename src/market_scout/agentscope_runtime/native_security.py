@@ -92,6 +92,7 @@ class NativeEventPublisher:
         from market_scout.events.public import sanitize_public_payload
 
         event_id = digest([self.lease.run_id, dedupe_key])
+        inserted = False
         async with self.store.transaction(self.lease) as (conn, row):
             exists = await conn.scalar(
                 select(self.store.outbox.c.event_id).where(
@@ -113,3 +114,8 @@ class NativeEventPublisher:
                     },
                     event_id=event_id,
                 )
+                inserted = True
+        if inserted and event_type in {"quality.completed", "quality.failed"}:
+            from market_scout.agentscope_runtime.telemetry import record_quality_scores
+
+            record_quality_scores(self.lease.run_id, event_id, payload or {})

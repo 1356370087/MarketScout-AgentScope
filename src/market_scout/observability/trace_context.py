@@ -7,7 +7,15 @@ from market_scout.observability.tracing import current_span_ids
 
 
 def current_traceparent(run_id: str) -> str:
-    """Create a W3C trace context from the current content-free span identity."""
+    """Create a W3C trace context from the active native span or deterministic run seed."""
+    try:
+        from market_scout.agentscope_runtime.telemetry import (
+            current_traceparent as native_traceparent,
+        )
+
+        return native_traceparent(run_id)
+    except Exception:  # noqa: BLE001 - deterministic fallback remains available
+        pass
     try:
         from opentelemetry.propagate import inject
 
